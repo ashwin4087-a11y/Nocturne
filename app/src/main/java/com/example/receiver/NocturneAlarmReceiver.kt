@@ -3,7 +3,12 @@ package com.example.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.example.data.db.NocturneDatabase
+import com.example.data.model.JourneyStatus
 import com.example.service.NocturneAlarmManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class NocturneAlarmReceiver : BroadcastReceiver() {
     companion object {
@@ -13,20 +18,43 @@ class NocturneAlarmReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        val appCtx = context.applicationContext ?: context
         when (intent.action) {
             ACTION_ALARM_TRIGGER -> {
                 val destination = intent.getStringExtra("EXTRA_DESTINATION") ?: "Your Destination"
                 val eta = intent.getIntExtra("EXTRA_ETA", 30)
-                NocturneAlarmManager.triggerAlarmNow(context, destination, eta)
+                NocturneAlarmManager.triggerAlarmNow(appCtx, destination, eta)
+                // Persist alarmTriggered = true asynchronously so ETA updates do not re-fire after "I'm awake"
+                val pendingResult = try {
+                    goAsync()
+                } catch (_: Exception) {
+                    null
+                }
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        val db = NocturneDatabase.getInstance(appCtx)
+                val active = db.journeyDao().getActiveJourneyDirect()
+                if (active != null && active.status == JourneyStatus.ACTIVE) {
+                    db.journeyDao().markActiveAlarmTriggeredAndClearSnooze(
+                        journeyId = active.id,
+                        alarmTriggered = true,
+                        triggeredAtMs = System.currentTimeMillis()
+                    )
+                }
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingResult?.finish()
+                    }
+                }
             }
             ACTION_DISMISS_ALARM -> {
-                NocturneAlarmManager.stopSoundAndVibration(context)
+                NocturneAlarmManager.dismissAlarmKeepTracking(appCtx)
             }
             ACTION_SNOOZE_ALARM -> {
                 val destination = intent.getStringExtra("EXTRA_DESTINATION") ?: "Your Destination"
                 val eta = intent.getIntExtra("EXTRA_ETA", 30)
                 val snoozeMin = intent.getIntExtra("EXTRA_SNOOZE_MINUTES", NocturneAlarmManager.DEFAULT_SNOOZE_MINUTES)
-                NocturneAlarmManager.snoozeAlarm(context, destination, eta, snoozeMin)
+                NocturneAlarmManager.snoozeAlarm(appCtx, destination, eta, snoozeMin)
             }
         }
     }

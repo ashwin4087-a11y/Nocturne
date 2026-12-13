@@ -170,6 +170,30 @@ fun ReadinessCheckScreen(
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp
                             )
+
+                            if (item.key == "EXACT_ALARM" && !item.isReady && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                TactileButton(
+                                    text = "ALLOW EXACT ALARMS",
+                                    onClick = {
+                                        val exactIntent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                        }
+                                        val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                        }
+                                        try {
+                                            context.startActivity(exactIntent)
+                                        } catch (_: Exception) {
+                                            context.startActivity(fallbackIntent)
+                                        }
+                                    },
+                                    testTag = "request_exact_alarm_button",
+                                    backgroundColor = theme.navy,
+                                    minHeight = 42.dp,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
                     }
                 }

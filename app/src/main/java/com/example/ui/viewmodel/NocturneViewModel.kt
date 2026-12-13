@@ -496,22 +496,17 @@ class NocturneViewModel(
             )
         )
 
-        // 3. Exact Alarm
-        val exactAlarmGranted = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-                alarmManager?.canScheduleExactAlarms() ?: true
-            } else {
-                true
-            }
-        } catch (e: Throwable) {
-            true
-        }
+        // 3. Exact Alarm (authoritative runtime capability check via AlarmManager.canScheduleExactAlarms)
+        val exactAlarmGranted = NocturneAlarmManager.canScheduleExactAlarms(context)
         list.add(
             ReadinessItem(
                 key = "EXACT_ALARM",
-                title = "Exact Alarm Permission",
-                explanation = "Enables pinpoint wake-up scheduling without OS battery-saver delays.",
+                title = "Exact Alarm Access (Alarms & Reminders)",
+                explanation = if (exactAlarmGranted) {
+                    "Exact wake-up and snooze timing enabled via AlarmManager."
+                } else {
+                    "Exact alarms are restricted. Snooze and arrival alerts use inexact setAndAllowWhileIdle() and may be delayed by OS batching. Tap below to grant 'Alarms & reminders'."
+                },
                 isReady = exactAlarmGranted
             )
         )
@@ -670,6 +665,12 @@ class NocturneViewModel(
     }
 
     fun endJourney(completed: Boolean) {
+        // Silence alarm, vibration, and notifications immediately before async DB work
+        com.example.service.NotificationHelper.cancelAllJourneyNotifications(context)
+        NocturneAlarmManager.cancelAlarm(context)
+        ActiveRouteHolder.clear()
+        _trackingRecoveryNotice.value = null
+
         viewModelScope.launch {
             val active = activeJourney.value ?: journeyRepo.getActiveJourneyDirect()
             if (active != null) {
@@ -683,11 +684,13 @@ class NocturneViewModel(
                 }
                 context.startService(stopIntent)
             } catch (_: Exception) {
-                // Service already stopped or background-restricted; cancel alarm directly
+                // Service already stopped or background-restricted; ensure stopService & alarm cleanup
+                try {
+                    context.stopService(Intent(context, NocturneTrackingService::class.java))
+                } catch (_: Exception) {}
             }
             NocturneAlarmManager.cancelAlarm(context)
-            ActiveRouteHolder.clear()
-            _trackingRecoveryNotice.value = null
+            com.example.service.NotificationHelper.cancelAllJourneyNotifications(context)
         }
     }
 

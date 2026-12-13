@@ -245,9 +245,9 @@ class RoomRoutePersistenceAndMigrationTest {
         v5Db.close()
         helper.close()
 
-        // Open the v5 file with Room v6 + MIGRATION_5_6 so Room validates the full schema integrity
+        // Open the v5 file with Room v7 + MIGRATION_5_6 + MIGRATION_6_7 so Room validates the full schema integrity
         val migratedDb = Room.databaseBuilder(context, NocturneDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(NocturneDatabase.MIGRATION_5_6)
+            .addMigrations(NocturneDatabase.MIGRATION_5_6, NocturneDatabase.MIGRATION_6_7)
             .allowMainThreadQueries()
             .build()
 

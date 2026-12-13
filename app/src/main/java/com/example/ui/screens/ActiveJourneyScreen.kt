@@ -34,10 +34,12 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
-import android.app.AlarmManager
-import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -109,10 +111,31 @@ fun ActiveJourneyScreen(
         "Awaiting fix"
     }
 
-    val scheduledAlarmStr = if (journey.targetScheduledAlarmMs > 0) {
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(journey.targetScheduledAlarmMs))
+    val context = LocalContext.current
+    val alarmScheduleStatus by com.example.service.NocturneAlarmManager.alarmScheduleStatus.collectAsState()
+    val hasExactAlarmCapability = isExactAlarmPermitted && com.example.service.NocturneAlarmManager.canScheduleExactAlarms(context)
+    val isInexactAlarm = !hasExactAlarmCapability || alarmScheduleStatus == com.example.service.AlarmScheduleStatus.INEXACT_FALLBACK
+    val hasPendingSnooze = journey.snoozeTriggerAtMs > 0L
+    val effectiveAlarmMs = if (hasPendingSnooze) journey.snoozeTriggerAtMs else journey.targetScheduledAlarmMs
+    val formattedAlarmTime = if (effectiveAlarmMs > 0L) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(effectiveAlarmMs))
     } else {
-        "Pending calculation"
+        null
+    }
+    val scheduledAlarmStr = when {
+        formattedAlarmTime == null -> "Pending calculation"
+        hasPendingSnooze && isInexactAlarm -> "~$formattedAlarmTime (Snoozed · Inexact)"
+        hasPendingSnooze -> "$formattedAlarmTime (Snoozed · Exact)"
+        isInexactAlarm -> "~$formattedAlarmTime (Inexact)"
+        else -> "$formattedAlarmTime (Exact)"
+    }
+    val headerAlarmStampText = when {
+        hasPendingSnooze && formattedAlarmTime != null ->
+            if (isInexactAlarm) "SNOOZED (~$formattedAlarmTime INEXACT)" else "SNOOZED ($formattedAlarmTime EXACT)"
+        journey.alarmTriggered -> "ALARM FIRED"
+        formattedAlarmTime != null ->
+            if (isInexactAlarm) "ARMED (~$formattedAlarmTime INEXACT)" else "ARMED ($formattedAlarmTime EXACT)"
+        else -> "ARMED (PENDING)"
     }
 
     var showTicketSheet by remember { mutableStateOf(false) }
@@ -175,10 +198,10 @@ fun ActiveJourneyScreen(
                     }
 
                     StatusStamp(
-                        text = if (journey.alarmTriggered) "ALARM FIRED" else "ARMED ($scheduledAlarmStr)",
+                        text = headerAlarmStampText,
                         icon = Icons.Default.Alarm,
-                        color = if (journey.alarmTriggered) theme.warnText else theme.navy,
-                        bgColor = if (journey.alarmTriggered) theme.warnBg else theme.bg
+                        color = if (journey.alarmTriggered && !hasPendingSnooze) theme.warnText else if (isInexactAlarm) theme.warnText else theme.navy,
+                        bgColor = if (journey.alarmTriggered && !hasPendingSnooze) theme.warnBg else if (isInexactAlarm) theme.warnBg else theme.bg
                     )
                 }
 
@@ -191,10 +214,10 @@ fun ActiveJourneyScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     // Exact Alarm Permission Warning Banner
-                    if (!isExactAlarmPermitted) {
+                    if (isInexactAlarm) {
                         item {
                             HazardStripeBanner(
-                                text = "EXACT ALARMS RESTRICTED: Device settings may delay wake-up alerts in battery-saver mode. Grant 'Alarms & Reminders' in App Settings for guaranteed precision.",
+                                text = "EXACT ALARMS RESTRICTED: Snooze and arrival alerts use inexact setAndAllowWhileIdle() and may be delayed by OS batching. Grant 'Alarms & Reminders' in System Settings.",
                                 isCritical = true
                             )
                         }
@@ -444,41 +467,55 @@ fun ActiveJourneyScreen(
                                 }
                             }
 
-                            val context = LocalContext.current
-                            val isExactRestricted = remember(context) {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                    val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-                                    am?.canScheduleExactAlarms() == false
-                                } else {
-                                    false
-                                }
-                            } || com.example.service.NocturneAlarmManager.lastScheduleStatus == com.example.service.AlarmScheduleStatus.INEXACT_FALLBACK
-
-                            if (isExactRestricted) {
+                            if (isInexactAlarm) {
                                 Spacer(modifier = Modifier.height(12.dp))
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .background(Color(0xFFFFF3CD), RoundedCornerShape(4.dp))
                                         .border(1.dp, Color(0xFFFFEEBA), RoundedCornerShape(4.dp))
-                                        .padding(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Warning,
-                                        contentDescription = "Alarm warning",
-                                        tint = Color(0xFF856404),
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "EXACT ALARM RESTRICTED: Standard wake-up fallback active. Wake-up may be delayed by system battery saving (Doze). Grant 'Alarms & reminders' in system settings for pinpoint timing.",
-                                        color = Color(0xFF856404),
-                                        fontSize = 9.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        lineHeight = 12.sp
-                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Default.Warning,
+                                            contentDescription = "Alarm warning",
+                                            tint = Color(0xFF856404),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "INEXACT ALARM MODE: 'Alarms & reminders' is restricted. Snooze and arrival alerts use setAndAllowWhileIdle() and may be deferred by Android.",
+                                            color = Color(0xFF856404),
+                                            fontSize = 9.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            lineHeight = 12.sp
+                                        )
+                                    }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        TactileButton(
+                                            text = "GRANT EXACT ALARMS",
+                                            onClick = {
+                                                val exactIntent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                                    data = Uri.fromParts("package", context.packageName, null)
+                                                }
+                                                val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                    data = Uri.fromParts("package", context.packageName, null)
+                                                }
+                                                try {
+                                                    context.startActivity(exactIntent)
+                                                } catch (_: Exception) {
+                                                    context.startActivity(fallbackIntent)
+                                                }
+                                            },
+                                            testTag = "active_request_exact_alarm_button",
+                                            backgroundColor = theme.navy,
+                                            minHeight = 38.dp,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
                             }
                         }

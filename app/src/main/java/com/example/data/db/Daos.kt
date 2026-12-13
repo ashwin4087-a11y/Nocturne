@@ -39,11 +39,17 @@ interface JourneyDao {
     @Query("SELECT * FROM journeys WHERE status = 'ACTIVE' ORDER BY id DESC")
     suspend fun getAllActiveJourneysDirect(): List<JourneyEntity>
 
-    @Query("UPDATE journeys SET status = 'CANCELLED', completedTimestamp = :cancelledAt WHERE status = 'ACTIVE'")
+    @Query("UPDATE journeys SET status = 'CANCELLED', completedTimestamp = :cancelledAt, snoozeTriggerAtMs = 0 WHERE status = 'ACTIVE'")
     suspend fun cancelAllActiveJourneys(cancelledAt: Long = System.currentTimeMillis())
 
-    @Query("UPDATE journeys SET status = :newStatus, completedTimestamp = :completedAt WHERE id = :journeyId AND status = 'ACTIVE'")
+    @Query("UPDATE journeys SET status = :newStatus, completedTimestamp = :completedAt, snoozeTriggerAtMs = 0 WHERE id = :journeyId AND status = 'ACTIVE'")
     suspend fun transitionActiveJourneyStatus(journeyId: Long, newStatus: JourneyStatus, completedAt: Long): Int
+
+    @Query("UPDATE journeys SET snoozeTriggerAtMs = :snoozeTriggerAtMs WHERE status = 'ACTIVE'")
+    suspend fun updateActiveSnoozeTriggerAtMs(snoozeTriggerAtMs: Long)
+
+    @Query("UPDATE journeys SET alarmTriggered = :alarmTriggered, alarmTriggeredTimestamp = :triggeredAtMs, snoozeTriggerAtMs = 0 WHERE id = :journeyId AND status = 'ACTIVE'")
+    suspend fun markActiveAlarmTriggeredAndClearSnooze(journeyId: Long, alarmTriggered: Boolean, triggeredAtMs: Long)
 
     @Transaction
     suspend fun startSingleActiveJourney(newJourney: JourneyEntity, replaceExisting: Boolean): Long? {

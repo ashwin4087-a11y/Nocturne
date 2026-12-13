@@ -37,15 +37,14 @@ object NotificationHelper {
             }
             notificationManager.createNotificationChannel(trackingChannel)
 
-            // Alarm Channel (Critical, high priority, heads-up)
+            // Alarm Channel (Critical, high priority, heads-up; vibration handled exclusively by NocturneAlarmManager)
             val alarmChannel = NotificationChannel(
                 ALARM_CHANNEL_ID,
                 "Nocturne Arrival Alarm",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Destination wake-up alarms and critical transit alerts."
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 800, 400, 800, 400, 1200)
+                enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             notificationManager.createNotificationChannel(alarmChannel)
@@ -220,5 +219,20 @@ object NotificationHelper {
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
+    }
+
+    fun cancelActiveTrackingNotifications(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(TRACKING_NOTIFICATION_ID)
+        nm?.cancel(ALARM_NOTIFICATION_ID)
+    }
+
+    fun cancelAllJourneyNotifications(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(TRACKING_NOTIFICATION_ID)
+        nm?.cancel(ALARM_NOTIFICATION_ID)
+        nm?.cancel(RECOVERY_NOTIFICATION_ID)
     }
 }

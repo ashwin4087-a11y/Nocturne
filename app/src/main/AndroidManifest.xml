@@ -73,6 +73,7 @@
             <intent-filter>
                 <action android:name="com.example.nocturne.ACTION_ALARM_TRIGGER" />
                 <action android:name="com.example.nocturne.ACTION_DISMISS_ALARM" />
+                <action android:name="com.example.nocturne.ACTION_SNOOZE_ALARM" />
             </intent-filter>
         </receiver>
 

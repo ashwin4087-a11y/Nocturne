@@ -83,6 +83,14 @@ object AlarmEvaluator {
         )
     }
 
+    data class RestartReconciliation(
+        val shouldTriggerNow: Boolean,
+        val shouldReschedule: Boolean,
+        val targetTriggerTimeMs: Long,
+        val isSnooze: Boolean,
+        val reasoning: String
+    )
+
     /**
      * Reconciles persisted alarm state on application restart or device boot.
      */
@@ -115,5 +123,48 @@ object AlarmEvaluator {
                 reasoning = "Re-arming pending exact alarm on application resumption."
             )
         }
+    }
+
+    /**
+     * Reconciles both pending snooze schedules and primary wake-up alarms after process death or reboot.
+     * Pending snoozes take priority even when the primary threshold alarm already triggered.
+     */
+    fun reconcileAlarmOrSnoozeOnRestart(
+        persistedScheduledTimestamp: Long,
+        persistedSnoozeTriggerMs: Long,
+        alreadyTriggered: Boolean,
+        currentTimeMs: Long = System.currentTimeMillis()
+    ): RestartReconciliation {
+        if (persistedSnoozeTriggerMs > 0L) {
+            return if (currentTimeMs >= persistedSnoozeTriggerMs) {
+                RestartReconciliation(
+                    shouldTriggerNow = true,
+                    shouldReschedule = false,
+                    targetTriggerTimeMs = currentTimeMs,
+                    isSnooze = true,
+                    reasoning = "Pending snooze trigger elapsed during restart or reboot."
+                )
+            } else {
+                RestartReconciliation(
+                    shouldTriggerNow = false,
+                    shouldReschedule = true,
+                    targetTriggerTimeMs = persistedSnoozeTriggerMs,
+                    isSnooze = true,
+                    reasoning = "Restoring persisted snooze alarm schedule on resumption."
+                )
+            }
+        }
+        val base = reconcileOnRestart(
+            persistedScheduledTimestamp = persistedScheduledTimestamp,
+            alreadyTriggered = alreadyTriggered,
+            currentTimeMs = currentTimeMs
+        )
+        return RestartReconciliation(
+            shouldTriggerNow = base.shouldTriggerNow,
+            shouldReschedule = base.shouldReschedule,
+            targetTriggerTimeMs = base.targetTriggerTimeMs,
+            isSnooze = false,
+            reasoning = base.reasoning
+        )
     }
 }

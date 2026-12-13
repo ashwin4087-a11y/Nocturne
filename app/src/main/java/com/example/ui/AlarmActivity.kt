@@ -48,9 +48,11 @@ import androidx.compose.ui.unit.sp
 import com.example.MainActivity
 import com.example.NocturneApplication
 import com.example.data.model.ThemePreference
+import com.example.data.repository.ActiveRouteHolder
 import com.example.receiver.NocturneAlarmReceiver
 import com.example.service.NocturneAlarmManager
 import com.example.service.NocturneTrackingService
+import com.example.service.NotificationHelper
 import com.example.ui.components.HardShadowBox
 import com.example.ui.components.HazardStripeBanner
 import com.example.ui.components.StatusStamp
@@ -74,7 +76,12 @@ class AlarmActivity : ComponentActivity() {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
             val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            keyguardManager?.requestDismissKeyguard(this, null)
+            try {
+                keyguardManager?.requestDismissKeyguard(
+                    this,
+                    object : KeyguardManager.KeyguardDismissCallback() {}
+                )
+            } catch (_: Exception) {}
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(
@@ -86,7 +93,7 @@ class AlarmActivity : ComponentActivity() {
         }
 
         if (intent?.action == NocturneAlarmReceiver.ACTION_DISMISS_ALARM || intent?.action == "ACTION_DISMISS_ALARM") {
-            NocturneAlarmManager.stopSoundAndVibration(this)
+            NocturneAlarmManager.dismissAlarmKeepTracking(this)
             finish()
             return
         }
@@ -132,20 +139,24 @@ class AlarmActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == NocturneAlarmReceiver.ACTION_DISMISS_ALARM || intent.action == "ACTION_DISMISS_ALARM") {
+            NocturneAlarmManager.dismissAlarmKeepTracking(this)
+            finish()
+        }
+    }
+
     private fun snoozeAlarm(destinationName: String, etaMinutes: Int) {
         NocturneAlarmManager.snoozeAlarm(this, destinationName, etaMinutes)
         finish()
     }
 
     private fun dismissAlarmAndEndJourney() {
-        NocturneAlarmManager.cancelAlarm(this)
-
-        try {
-            val stopIntent = Intent(this, NocturneTrackingService::class.java).apply {
-                action = NocturneTrackingService.ACTION_STOP_TRACKING
-            }
-            startService(stopIntent)
-        } catch (_: Exception) {}
+        NocturneAlarmManager.cancelAlarm(applicationContext)
+        NotificationHelper.cancelAllJourneyNotifications(applicationContext)
+        ActiveRouteHolder.clear()
 
         val app = application as? NocturneApplication
         if (app != null) {
@@ -154,12 +165,29 @@ class AlarmActivity : ComponentActivity() {
                     val active = app.journeyRepository.getActiveJourneyDirect()
                     if (active != null) {
                         app.journeyRepository.endJourney(active.id, completed = true)
+                    } else {
+                        app.journeyRepository.endAllActiveJourneys(completed = true)
                     }
                 }
+                stopTrackingServiceSafely()
                 navigateToMainAndFinish()
             }
         } else {
+            stopTrackingServiceSafely()
             navigateToMainAndFinish()
+        }
+    }
+
+    private fun stopTrackingServiceSafely() {
+        try {
+            val stopIntent = Intent(this, NocturneTrackingService::class.java).apply {
+                action = NocturneTrackingService.ACTION_STOP_TRACKING
+            }
+            startService(stopIntent)
+        } catch (_: Exception) {
+            try {
+                stopService(Intent(this, NocturneTrackingService::class.java))
+            } catch (_: Exception) {}
         }
     }
 
@@ -172,7 +200,7 @@ class AlarmActivity : ComponentActivity() {
     }
 
     private fun keepTrackingAndSilence() {
-        NocturneAlarmManager.stopSoundAndVibration(this)
+        NocturneAlarmManager.dismissAlarmKeepTracking(this)
         val mainIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }

@@ -87,10 +87,11 @@ class BootReceiver : BroadcastReceiver() {
                     return BootRecoveryOutcome.FGS_RESTARTED
                 }
 
-                // If OS or permission state prevents starting FGS on boot, reconcile persisted alarm
+                // If OS or permission state prevents starting FGS on boot, reconcile persisted alarm/snooze
                 // and post an honest recovery prompt so the passenger is notified without false tracking claims.
-                val decision = AlarmEvaluator.reconcileOnRestart(
+                val decision = AlarmEvaluator.reconcileAlarmOrSnoozeOnRestart(
                     persistedScheduledTimestamp = activeJourney.targetScheduledAlarmMs,
+                    persistedSnoozeTriggerMs = activeJourney.snoozeTriggerAtMs,
                     alreadyTriggered = activeJourney.alarmTriggered,
                     currentTimeMs = System.currentTimeMillis()
                 )
@@ -98,7 +99,8 @@ class BootReceiver : BroadcastReceiver() {
                     db.journeyDao().updateJourney(
                         activeJourney.copy(
                             alarmTriggered = true,
-                            alarmTriggeredTimestamp = System.currentTimeMillis()
+                            alarmTriggeredTimestamp = System.currentTimeMillis(),
+                            snoozeTriggerAtMs = 0L
                         )
                     )
                     NocturneAlarmManager.triggerAlarmNow(
@@ -107,12 +109,21 @@ class BootReceiver : BroadcastReceiver() {
                         activeJourney.etaMinutesPoint
                     )
                 } else if (decision.shouldReschedule) {
-                    NocturneAlarmManager.scheduleExactAlarm(
-                        context,
-                        decision.targetTriggerTimeMs,
-                        activeJourney.destinationName,
-                        activeJourney.etaMinutesPoint
-                    )
+                    if (decision.isSnooze) {
+                        NocturneAlarmManager.restoreScheduledSnooze(
+                            context = context,
+                            triggerAtMillis = decision.targetTriggerTimeMs,
+                            destinationName = activeJourney.destinationName,
+                            etaMinutes = activeJourney.etaMinutesPoint
+                        )
+                    } else {
+                        NocturneAlarmManager.scheduleExactAlarm(
+                            context,
+                            decision.targetTriggerTimeMs,
+                            activeJourney.destinationName,
+                            activeJourney.etaMinutesPoint
+                        )
+                    }
                 }
 
                 val notifManager =

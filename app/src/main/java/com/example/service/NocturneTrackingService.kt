@@ -59,6 +59,15 @@ data class RawLocationFix(
     val timestamp: Long
 )
 
+data class TrackingNotificationSignature(
+    val destinationName: String,
+    val etaMinutes: Int,
+    val etaRange: String,
+    val roundedDistanceTenthsKm: Int,
+    val statusText: String,
+    val isGpsStale: Boolean
+)
+
 sealed interface TelemetryEvent {
     data class LocationFix(
         val fix: RawLocationFix,
@@ -87,8 +96,11 @@ class NocturneTrackingService : Service() {
 
     // Monotonic fix tracking & generation counter for race-free sequential processing
     private var lastAcceptedFixElapsedRealtime: Long = 0L
+    private var lastProfileSwitchElapsedRealtime: Long = 0L
     private var isMarkedStale: Boolean = false
     private var lastRawLocationForSpeed: RawLocationFix? = null
+    private var lastNotificationSignature: TrackingNotificationSignature? = null
+    private var notificationDispatchCount: Int = 0
     private val fixGeneration = AtomicLong(0L)
 
     // Ordered telemetry channel to guarantee sequential, race-free processing
@@ -102,7 +114,8 @@ class NocturneTrackingService : Service() {
         const val EXTRA_SCENARIO = "EXTRA_SCENARIO"
 
         const val WATCHDOG_INTERVAL_MS = 5_000L // Check every 5 seconds
-        const val STALE_GPS_THRESHOLD_MS = 60_000L // Stale after 60 seconds silence
+        const val STALE_GPS_THRESHOLD_MS = 60_000L // Baseline approach-profile threshold (60s)
+        const val PROFILE_SWITCH_COOLDOWN_MS = AdaptivePollingPolicy.DEFAULT_PROFILE_SWITCH_COOLDOWN_MS
 
         // Injectable monotonic clock for testing
         var clock: ElapsedRealtimeClock = SystemElapsedRealtimeClock
@@ -197,9 +210,13 @@ class NocturneTrackingService : Service() {
 
         // Initialize monotonic reference with journey-start time to handle missing initial fixes safely
         lastAcceptedFixElapsedRealtime = clock.elapsedRealtime()
+        lastProfileSwitchElapsedRealtime = lastAcceptedFixElapsedRealtime
         isMarkedStale = false
         lastRawLocationForSpeed = null
         hasReceivedRealFix = false
+        activeProviderSource = null
+        lastNotificationSignature = null
+        notificationDispatchCount = 0
 
         val initialNotif = NotificationHelper.buildTrackingNotification(
             this,
@@ -267,8 +284,10 @@ class NocturneTrackingService : Service() {
 
             reconcileAlarmSchedule(db, journey)
 
-            val restoredNotif = NotificationHelper.buildTrackingNotification(
-                context = applicationContext,
+            val notificationManager =
+                getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            notificationManager?.cancel(NotificationHelper.RECOVERY_NOTIFICATION_ID)
+            publishTrackingNotificationIfChanged(
                 destinationName = journey.destinationName,
                 etaMinutes = journey.etaMinutesPoint,
                 etaRange = "${journey.etaMinutesLower}-${journey.etaMinutesUpper}m",
@@ -276,10 +295,6 @@ class NocturneTrackingService : Service() {
                 statusText = if (journey.gpsStale) "GPS STALE · TRACKING DEGRADED" else "TRACKING ACTIVE",
                 isGpsStale = journey.gpsStale
             )
-            val notificationManager =
-                getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
-            notificationManager?.cancel(NotificationHelper.RECOVERY_NOTIFICATION_ID)
-            notificationManager?.notify(NotificationHelper.TRACKING_NOTIFICATION_ID, restoredNotif)
         }
 
         if (_currentScenarioFlow.value == SimulationScenario.REAL_GPS) {
@@ -292,13 +307,20 @@ class NocturneTrackingService : Service() {
         val trackedId = currentJourneyId
         _isTrackingActive.value = false
         currentJourneyId = -1L
+        lastProfileSwitchElapsedRealtime = 0L
+        lastNotificationSignature = null
         stopLocationUpdates()
         simulationJob?.cancel()
         simulationJob = null
         watchdogJob?.cancel()
         watchdogJob = null
         ActiveRouteHolder.clear()
-        NocturneAlarmManager.cancelAlarm(this)
+        NocturneAlarmManager.cancelAlarm(applicationContext)
+        if (cancelActiveRoomJourney) {
+            NotificationHelper.cancelAllJourneyNotifications(applicationContext)
+        } else {
+            NotificationHelper.cancelActiveTrackingNotifications(applicationContext)
+        }
 
         if (cancelActiveRoomJourney) {
             val appCtx = applicationContext
@@ -360,8 +382,9 @@ class NocturneTrackingService : Service() {
         }
 
         val silenceDurationMs = checkElapsedRealtime - lastAcceptedFixElapsedRealtime
+        val staleThresholdMs = AdaptivePollingPolicy.staleThresholdMsFor(currentPollingProfile)
 
-        if (silenceDurationMs > STALE_GPS_THRESHOLD_MS) {
+        if (silenceDurationMs > staleThresholdMs) {
             // Avoid redundant database writes and notification updates while GPS remains stale
             if (isMarkedStale) {
                 return
@@ -400,8 +423,7 @@ class NocturneTrackingService : Service() {
             }
 
             // Update foreground notification to clearly display "GPS STALE · TRACKING DEGRADED"
-            val notif = NotificationHelper.buildTrackingNotification(
-                context = applicationContext,
+            publishTrackingNotificationIfChanged(
                 destinationName = journey.destinationName,
                 etaMinutes = journey.etaMinutesPoint,
                 etaRange = "${journey.etaMinutesLower}-${journey.etaMinutesUpper}m",
@@ -409,9 +431,6 @@ class NocturneTrackingService : Service() {
                 statusText = "GPS STALE · TRACKING DEGRADED",
                 isGpsStale = true
             )
-            val notificationManager =
-                getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            notificationManager.notify(NotificationHelper.TRACKING_NOTIFICATION_ID, notif)
         } else {
             // GPS is not stale; ensure flag is reset if within threshold
             if (isMarkedStale) {
@@ -421,8 +440,9 @@ class NocturneTrackingService : Service() {
     }
 
     private suspend fun reconcileAlarmSchedule(db: NocturneDatabase, journey: JourneyEntity) {
-        val decision = AlarmEvaluator.reconcileOnRestart(
+        val decision = AlarmEvaluator.reconcileAlarmOrSnoozeOnRestart(
             persistedScheduledTimestamp = journey.targetScheduledAlarmMs,
+            persistedSnoozeTriggerMs = journey.snoozeTriggerAtMs,
             alreadyTriggered = journey.alarmTriggered,
             currentTimeMs = System.currentTimeMillis()
         )
@@ -431,7 +451,8 @@ class NocturneTrackingService : Service() {
             db.journeyDao().updateJourney(
                 journey.copy(
                     alarmTriggered = true,
-                    alarmTriggeredTimestamp = System.currentTimeMillis()
+                    alarmTriggeredTimestamp = System.currentTimeMillis(),
+                    snoozeTriggerAtMs = 0L
                 )
             )
             NocturneAlarmManager.triggerAlarmNow(
@@ -440,12 +461,21 @@ class NocturneTrackingService : Service() {
                 journey.etaMinutesPoint
             )
         } else if (decision.shouldReschedule) {
-            NocturneAlarmManager.scheduleExactAlarm(
-                applicationContext,
-                decision.targetTriggerTimeMs,
-                journey.destinationName,
-                journey.etaMinutesPoint
-            )
+            if (decision.isSnooze) {
+                NocturneAlarmManager.restoreScheduledSnooze(
+                    context = applicationContext,
+                    triggerAtMillis = decision.targetTriggerTimeMs,
+                    destinationName = journey.destinationName,
+                    etaMinutes = journey.etaMinutesPoint
+                )
+            } else {
+                NocturneAlarmManager.scheduleExactAlarm(
+                    applicationContext,
+                    decision.targetTriggerTimeMs,
+                    journey.destinationName,
+                    journey.etaMinutesPoint
+                )
+            }
         }
     }
 
@@ -465,6 +495,7 @@ class NocturneTrackingService : Service() {
         }
         locationCollectionJob?.cancel()
         currentPollingProfile = profile
+        lastProfileSwitchElapsedRealtime = clock.elapsedRealtime()
         val config = AdaptivePollingPolicy.forProfile(profile)
         val provider = getOrCreateLocationProvider()
 
@@ -472,8 +503,11 @@ class NocturneTrackingService : Service() {
             provider.observeLocationUpdates(config).collect { event ->
                 when (event) {
                     is LocationEvent.ProviderSwitched -> {
+                        val previousSource = activeProviderSource
                         activeProviderSource = event.activeSource
-                        android.util.Log.i("NocturneTracking", event.reason)
+                        if (previousSource != event.activeSource) {
+                            android.util.Log.i("NocturneTracking", event.reason)
+                        }
                     }
                     is LocationEvent.Fix -> {
                         if (_currentScenarioFlow.value == SimulationScenario.REAL_GPS) {
@@ -561,8 +595,7 @@ class NocturneTrackingService : Service() {
             anomalyDetail = reason
         )
         db.journeyDao().updateJourney(updated)
-        val notif = NotificationHelper.buildTrackingNotification(
-            context = applicationContext,
+        publishTrackingNotificationIfChanged(
             destinationName = journey.destinationName,
             etaMinutes = journey.etaMinutesPoint,
             etaRange = "${journey.etaMinutesLower}-${journey.etaMinutesUpper}m",
@@ -570,9 +603,6 @@ class NocturneTrackingService : Service() {
             statusText = "LOCATION UNAVAILABLE · PAUSED",
             isGpsStale = true
         )
-        val notificationManager =
-            getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        notificationManager.notify(NotificationHelper.TRACKING_NOTIFICATION_ID, notif)
     }
 
     private fun deriveSpeedFromDisplacement(
@@ -784,19 +814,29 @@ class NocturneTrackingService : Service() {
             latestAccuracyMeters = fix.accuracyMeters
         )
 
-        // Adapt location polling cadence to distance, motion, and GPS state
+        // Adapt location polling cadence to distance, motion, and GPS state with hysteresis
         if (_isTrackingActive.value &&
             _currentScenarioFlow.value == SimulationScenario.REAL_GPS &&
             locationCollectionJob != null
         ) {
             val desiredProfile = AdaptivePollingPolicy.selectProfile(
                 remainingDistanceKm = remainingRouteKm,
-                speedKmh = etaResult.effectiveSpeedKmh,
+                speedKmh = fix.speedKmh,
                 isStationary = etaResult.isStationary,
                 gpsStale = false,
                 hasFixYet = true
             )
-            if (desiredProfile != currentPollingProfile) {
+            val elapsedSinceSwitch = (receivedElapsedRealtime - lastProfileSwitchElapsedRealtime).coerceAtLeast(0L)
+            if (AdaptivePollingPolicy.shouldSwitchProfile(
+                    currentProfile = currentPollingProfile,
+                    desiredProfile = desiredProfile,
+                    remainingDistanceKm = remainingRouteKm,
+                    gpsStale = false,
+                    hasFixYet = true,
+                    elapsedSinceLastSwitchMs = elapsedSinceSwitch,
+                    cooldownMs = PROFILE_SWITCH_COOLDOWN_MS
+                )
+            ) {
                 startRealLocationUpdates(desiredProfile)
             }
         }
@@ -834,6 +874,14 @@ class NocturneTrackingService : Service() {
             newAlarmTriggered = true
             alarmTriggeredTimestamp = System.currentTimeMillis()
             updatedScheduledTimeMs = fix.timestamp
+            // Persist alarmTriggered = true before firing so restarts or concurrent checks cannot double-fire
+            db.journeyDao().updateJourney(
+                journey.copy(
+                    alarmTriggered = true,
+                    alarmTriggeredTimestamp = alarmTriggeredTimestamp,
+                    targetScheduledAlarmMs = updatedScheduledTimeMs
+                )
+            )
             NocturneAlarmManager.triggerAlarmNow(
                 applicationContext,
                 journey.destinationName,
@@ -854,6 +902,15 @@ class NocturneTrackingService : Service() {
             ?: (if (!geometryAssessment.isUsable) RouteDeviationState.UNAVAILABLE_GEOMETRY.name else RouteDeviationState.NORMAL.name)
         val crossTrackKm = eval?.crossTrackDistanceKm ?: distanceAssessment.crossTrackKm
 
+        // Preserve any concurrent snooze trigger persisted while telemetry ran unless alarm just fired
+        val latestSnoozeMs = if (alarmDecision.shouldTriggerNow && !journey.alarmTriggered) {
+            0L
+        } else {
+            val dbSnooze = db.journeyDao().getJourneyById(journey.id)?.snoozeTriggerAtMs ?: 0L
+            val memSnooze = if (NocturneAlarmManager.isSnoozePending) NocturneAlarmManager.lastScheduledTriggerAtMs else 0L
+            maxOf(journey.snoozeTriggerAtMs, dbSnooze, memSnooze)
+        }
+
         // 6. Persist Updated Journey State Durably in Room (clearing gpsStale on recovery)
         val updatedJourney = journey.copy(
             lastKnownLat = fix.lat,
@@ -873,6 +930,7 @@ class NocturneTrackingService : Service() {
             alarmTriggered = newAlarmTriggered,
             alarmTriggeredTimestamp = alarmTriggeredTimestamp,
             targetScheduledAlarmMs = updatedScheduledTimeMs,
+            snoozeTriggerAtMs = latestSnoozeMs,
             isVehicleStationary = etaResult.isStationary,
             stationaryDurationMs = etaResult.stationaryDurationMs,
             gpsStale = false, // Cleanly cleared on recovery
@@ -881,9 +939,8 @@ class NocturneTrackingService : Service() {
         )
         db.journeyDao().updateJourney(updatedJourney)
 
-        // 7. Update Ongoing Foreground Notification
-        val notif = NotificationHelper.buildTrackingNotification(
-            context = applicationContext,
+        // 7. Update Ongoing Foreground Notification (deduplicated to avoid binder/UI churn)
+        publishTrackingNotificationIfChanged(
             destinationName = journey.destinationName,
             etaMinutes = etaResult.pointMinutes,
             etaRange = "${etaResult.lowerMinutes}-${etaResult.upperMinutes}m",
@@ -891,9 +948,41 @@ class NocturneTrackingService : Service() {
             statusText = if (etaResult.isStationary) "STOPPED (${(etaResult.stationaryDurationMs/60000)}m)" else if (anomalyResult.isAnomaly) anomalyResult.type.name else etaResult.confidence.name,
             isGpsStale = false
         )
+    }
+
+    private fun publishTrackingNotificationIfChanged(
+        destinationName: String,
+        etaMinutes: Int,
+        etaRange: String,
+        distanceKm: Double,
+        statusText: String,
+        isGpsStale: Boolean
+    ) {
+        val signature = TrackingNotificationSignature(
+            destinationName = destinationName,
+            etaMinutes = etaMinutes,
+            etaRange = etaRange,
+            roundedDistanceTenthsKm = (distanceKm * 10).toInt(),
+            statusText = statusText,
+            isGpsStale = isGpsStale
+        )
+        if (signature == lastNotificationSignature) {
+            return
+        }
+        lastNotificationSignature = signature
+        val notif = NotificationHelper.buildTrackingNotification(
+            context = applicationContext,
+            destinationName = destinationName,
+            etaMinutes = etaMinutes,
+            etaRange = etaRange,
+            distanceKm = distanceKm,
+            statusText = statusText,
+            isGpsStale = isGpsStale
+        )
         val notificationManager =
-            getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        notificationManager.notify(NotificationHelper.TRACKING_NOTIFICATION_ID, notif)
+            getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+        notificationManager?.notify(NotificationHelper.TRACKING_NOTIFICATION_ID, notif)
+        notificationDispatchCount++
     }
 
     override fun onDestroy() {
@@ -930,6 +1019,18 @@ class NocturneTrackingService : Service() {
 
     @VisibleForTesting
     fun getCurrentPollingProfileForTest(): LocationPollingProfile = currentPollingProfile
+
+    @VisibleForTesting
+    fun setPollingProfileForTest(profile: LocationPollingProfile) {
+        currentPollingProfile = profile
+    }
+
+    @VisibleForTesting
+    fun getCurrentStaleThresholdMsForTest(): Long =
+        AdaptivePollingPolicy.staleThresholdMsFor(currentPollingProfile)
+
+    @VisibleForTesting
+    fun getNotificationDispatchCountForTest(): Int = notificationDispatchCount
 
     @VisibleForTesting
     fun getActiveProviderSourceForTest(): LocationProviderSource? = activeProviderSource

@@ -67,6 +67,7 @@ data class JourneyEntity(
     val alarmTriggered: Boolean = false,
     val alarmTriggeredTimestamp: Long? = null,
     val targetScheduledAlarmMs: Long = 0L, // Durable scheduled alarm trigger timestamp
+    val snoozeTriggerAtMs: Long = 0L, // Durable pending snooze trigger timestamp
     val isVehicleStationary: Boolean = false,
     val stationaryDurationMs: Long = 0L,
     val gpsStale: Boolean = false,

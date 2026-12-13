@@ -18,7 +18,7 @@ import com.example.data.model.PersistedRouteEntity
         CachedPlaceEntity::class,
         PersistedRouteEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class NocturneDatabase : RoomDatabase() {
@@ -137,6 +137,16 @@ abstract class NocturneDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Migration from Schema Version 6 to Version 7:
+         * Adds persistent snooze trigger timestamp to active journeys for reboot and process-death recovery.
+         */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE journeys ADD COLUMN snoozeTriggerAtMs INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): NocturneDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -149,7 +159,8 @@ abstract class NocturneDatabase : RoomDatabase() {
                         MIGRATION_2_3,
                         MIGRATION_3_4,
                         MIGRATION_4_5,
-                        MIGRATION_5_6
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
                     )
                     .build()
                 INSTANCE = instance
