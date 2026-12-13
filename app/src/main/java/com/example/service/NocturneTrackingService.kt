@@ -1,35 +1,48 @@
 package com.example.service
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.example.data.db.NocturneDatabase
 import com.example.data.model.AnomalyType
 import com.example.data.model.ConfidenceLevel
+import com.example.data.model.DistanceSource
 import com.example.data.model.JourneyEntity
 import com.example.data.model.JourneyStatus
 import com.example.data.model.ObservationEntity
+import com.example.data.model.RouteDeviationState
+import com.example.data.model.RouteOption
 import com.example.data.model.SimulationScenario
+import com.example.data.model.TransitMode
+import com.example.data.repository.ActiveRouteHolder
 import com.example.engine.AlarmEvaluator
 import com.example.engine.AnomalyDetector
 import com.example.engine.EtaEngine
 import com.example.engine.GeoMath
-import com.google.android.gms.location.FusedLocationProviderClient
-import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
-import com.google.android.gms.location.LocationResult
-import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
+import com.example.engine.RouteIntelligence
+import com.example.location.AdaptivePollingPolicy
+import com.example.location.AndroidLocationProvider
+import com.example.location.FallbackLocationProvider
+import com.example.location.FusedLocationProvider
+import com.example.location.LocationEvent
+import com.example.location.LocationFailureReason
+import com.example.location.LocationPollingProfile
+import com.example.location.LocationProvider
+import com.example.location.LocationProviderSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,10 +74,12 @@ sealed interface TelemetryEvent {
 
 class NocturneTrackingService : Service() {
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
-    private var fusedLocationClient: FusedLocationProviderClient? = null
-    private var locationCallback: LocationCallback? = null
-    private var locationManager: LocationManager? = null
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var locationProvider: LocationProvider? = null
+    private var locationCollectionJob: Job? = null
+    private var currentPollingProfile: LocationPollingProfile = LocationPollingProfile.HIGH_PRECISION_APPROACH
+    private var activeProviderSource: LocationProviderSource? = null
+    private var hasReceivedRealFix: Boolean = false
 
     private var currentJourneyId: Long = -1L
     private var simulationJob: Job? = null
@@ -73,6 +88,7 @@ class NocturneTrackingService : Service() {
     // Monotonic fix tracking & generation counter for race-free sequential processing
     private var lastAcceptedFixElapsedRealtime: Long = 0L
     private var isMarkedStale: Boolean = false
+    private var lastRawLocationForSpeed: RawLocationFix? = null
     private val fixGeneration = AtomicLong(0L)
 
     // Ordered telemetry channel to guarantee sequential, race-free processing
@@ -101,12 +117,7 @@ class NocturneTrackingService : Service() {
     override fun onCreate() {
         super.onCreate()
         NotificationHelper.createChannels(this)
-        try {
-            fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
-            locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        getOrCreateLocationProvider()
 
         // Sequential event pipeline consumer
         serviceScope.launch {
@@ -130,7 +141,7 @@ class NocturneTrackingService : Service() {
                 startTracking(journeyId)
             }
             ACTION_STOP_TRACKING -> {
-                stopTracking()
+                stopTracking(cancelActiveRoomJourney = true)
             }
             ACTION_SET_SCENARIO -> {
                 val scenarioName = intent.getStringExtra(EXTRA_SCENARIO)
@@ -139,17 +150,56 @@ class NocturneTrackingService : Service() {
                 } ?: SimulationScenario.REAL_GPS
                 setScenario(scenario)
             }
+            null -> {
+                // Process recreated by OS via START_STICKY: recover active journey from Room if valid
+                startTracking(-1L)
+            }
         }
         return START_STICKY
     }
 
+    private fun hasLocationPermission(): Boolean {
+        val fine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
     private fun startTracking(journeyId: Long) {
+        if (!hasLocationPermission()) {
+            android.util.Log.w("NocturneTracking", "Cannot start location foreground service without location permission")
+            _isTrackingActive.value = false
+            stopSelf()
+            return
+        }
+
+        // Idempotency guard: avoid resetting telemetry state or duplicating subscriptions on repeated start intents
+        val isSameActiveSession = _isTrackingActive.value &&
+            currentJourneyId > 0L &&
+            (journeyId == currentJourneyId || journeyId <= 0L)
+        if (isSameActiveSession) {
+            if (_currentScenarioFlow.value == SimulationScenario.REAL_GPS && locationCollectionJob?.isActive != true) {
+                startRealLocationUpdates(currentPollingProfile)
+            }
+            if (watchdogJob?.isActive != true) {
+                startGpsWatchdog()
+            }
+            return
+        }
+
         currentJourneyId = journeyId
         _isTrackingActive.value = true
 
         // Initialize monotonic reference with journey-start time to handle missing initial fixes safely
         lastAcceptedFixElapsedRealtime = clock.elapsedRealtime()
         isMarkedStale = false
+        lastRawLocationForSpeed = null
+        hasReceivedRealFix = false
 
         val initialNotif = NotificationHelper.buildTrackingNotification(
             this,
@@ -160,44 +210,122 @@ class NocturneTrackingService : Service() {
             "Acquiring GPS fix..."
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NotificationHelper.TRACKING_NOTIFICATION_ID,
-                initialNotif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-        } else {
-            startForeground(NotificationHelper.TRACKING_NOTIFICATION_ID, initialNotif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NotificationHelper.TRACKING_NOTIFICATION_ID,
+                    initialNotif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                )
+            } else {
+                startForeground(NotificationHelper.TRACKING_NOTIFICATION_ID, initialNotif)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("NocturneTracking", "Foreground location service blocked by OS policy: ${e.message}")
+            _isTrackingActive.value = false
+            currentJourneyId = -1L
+            stopSelf()
+            return
         }
 
-        // Reconcile durable alarm schedule on service restart / boot
+        // Verify active journey exists in Room and reconcile persisted alarm & verified route geometry
         serviceScope.launch {
             val db = NocturneDatabase.getInstance(applicationContext)
-            val journey = if (journeyId > 0) {
+            val journey = if (journeyId > 0L) {
                 db.journeyDao().getJourneyById(journeyId)
             } else {
                 db.journeyDao().getActiveJourneyDirect()
             }
 
-            if (journey != null && journey.status == JourneyStatus.ACTIVE) {
-                reconcileAlarmSchedule(journey)
+            if (journey == null || journey.status != JourneyStatus.ACTIVE) {
+                android.util.Log.i("NocturneTracking", "No active journey in Room for service start ($journeyId); stopping cleanly.")
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    stopTracking(cancelActiveRoomJourney = false)
+                }
+                return@launch
             }
+
+            currentJourneyId = journey.id
+
+            val persistedRoute = if (journey.routeDistanceSource == "MAPPED_ROUTE") {
+                db.persistedRouteDao().getRouteForJourney(journey.id)
+            } else {
+                null
+            }
+            val assessment = RouteIntelligence.assessVerifiedGeometry(
+                transportMode = journey.transportMode,
+                routeDistanceSource = journey.routeDistanceSource,
+                persistedRoute = persistedRoute,
+                activeRouteOption = ActiveRouteHolder.activeRouteOption,
+                activePolylinePoints = ActiveRouteHolder.activePolylinePoints
+            )
+            if (assessment.isUsable) {
+                ActiveRouteHolder.activePolylinePoints = assessment.polylinePoints
+                ActiveRouteHolder.currentTransportMode = journey.transportMode
+            }
+
+            reconcileAlarmSchedule(db, journey)
+
+            val restoredNotif = NotificationHelper.buildTrackingNotification(
+                context = applicationContext,
+                destinationName = journey.destinationName,
+                etaMinutes = journey.etaMinutesPoint,
+                etaRange = "${journey.etaMinutesLower}-${journey.etaMinutesUpper}m",
+                distanceKm = journey.remainingDistanceKm,
+                statusText = if (journey.gpsStale) "GPS STALE · TRACKING DEGRADED" else "TRACKING ACTIVE",
+                isGpsStale = journey.gpsStale
+            )
+            val notificationManager =
+                getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            notificationManager?.cancel(NotificationHelper.RECOVERY_NOTIFICATION_ID)
+            notificationManager?.notify(NotificationHelper.TRACKING_NOTIFICATION_ID, restoredNotif)
         }
 
-        startRealLocationUpdates()
+        if (_currentScenarioFlow.value == SimulationScenario.REAL_GPS) {
+            startRealLocationUpdates(LocationPollingProfile.HIGH_PRECISION_APPROACH)
+        }
         startGpsWatchdog()
     }
 
-    private fun stopTracking() {
+    private fun stopTracking(cancelActiveRoomJourney: Boolean = true) {
+        val trackedId = currentJourneyId
         _isTrackingActive.value = false
+        currentJourneyId = -1L
         stopLocationUpdates()
         simulationJob?.cancel()
         simulationJob = null
         watchdogJob?.cancel()
         watchdogJob = null
+        ActiveRouteHolder.clear()
         NocturneAlarmManager.cancelAlarm(this)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+
+        if (cancelActiveRoomJourney) {
+            val appCtx = applicationContext
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val db = NocturneDatabase.getInstance(appCtx)
+                    val target = if (trackedId > 0L) {
+                        db.journeyDao().getJourneyById(trackedId)
+                    } else {
+                        db.journeyDao().getActiveJourneyDirect()
+                    }
+                    if (target != null && target.status == JourneyStatus.ACTIVE) {
+                        db.journeyDao().transitionActiveJourneyStatus(
+                            journeyId = target.id,
+                            newStatus = JourneyStatus.CANCELLED,
+                            completedAt = System.currentTimeMillis()
+                        )
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.w("NocturneTracking", "Unable to update cancelled journey state on stop: ${e.message}")
+                }
+            }
+        }
+
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
         stopSelf()
     }
 
@@ -246,14 +374,30 @@ class NocturneTrackingService : Service() {
             isMarkedStale = true
 
             // Set degraded state: confidence = UNRELIABLE, gpsStale = true, anomaly = STALE_GPS_DATA
-            // Do NOT fabricate new ETA from stale coordinates; preserve existing ETA points.
+            // Widen upper ETA bound by silence duration without fabricating a new point ETA.
+            val silenceMinutes = (silenceDurationMs / 60_000L).toInt().coerceAtLeast(1)
+            val widenedUpper = if (journey.etaMinutesUpper > 0) {
+                journey.etaMinutesUpper + silenceMinutes
+            } else {
+                0
+            }
             val updatedJourney = journey.copy(
                 gpsStale = true,
                 confidence = ConfidenceLevel.UNRELIABLE,
                 anomalyType = AnomalyType.STALE_GPS_DATA,
+                etaMinutesUpper = widenedUpper,
                 anomalyDetail = "GPS silent for ${(silenceDurationMs / 1000)}s · Tracking degraded"
             )
             db.journeyDao().updateJourney(updatedJourney)
+
+            // Bump polling profile to high precision while recovering from stale GPS silence
+            if (_isTrackingActive.value &&
+                _currentScenarioFlow.value == SimulationScenario.REAL_GPS &&
+                locationCollectionJob != null &&
+                currentPollingProfile != LocationPollingProfile.HIGH_PRECISION_APPROACH
+            ) {
+                startRealLocationUpdates(LocationPollingProfile.HIGH_PRECISION_APPROACH)
+            }
 
             // Update foreground notification to clearly display "GPS STALE · TRACKING DEGRADED"
             val notif = NotificationHelper.buildTrackingNotification(
@@ -276,7 +420,7 @@ class NocturneTrackingService : Service() {
         }
     }
 
-    private fun reconcileAlarmSchedule(journey: JourneyEntity) {
+    private suspend fun reconcileAlarmSchedule(db: NocturneDatabase, journey: JourneyEntity) {
         val decision = AlarmEvaluator.reconcileOnRestart(
             persistedScheduledTimestamp = journey.targetScheduledAlarmMs,
             alreadyTriggered = journey.alarmTriggered,
@@ -284,6 +428,12 @@ class NocturneTrackingService : Service() {
         )
 
         if (decision.shouldTriggerNow) {
+            db.journeyDao().updateJourney(
+                journey.copy(
+                    alarmTriggered = true,
+                    alarmTriggeredTimestamp = System.currentTimeMillis()
+                )
+            )
             NocturneAlarmManager.triggerAlarmNow(
                 applicationContext,
                 journey.destinationName,
@@ -299,54 +449,164 @@ class NocturneTrackingService : Service() {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startRealLocationUpdates() {
-        try {
-            val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
-                .setMinUpdateIntervalMillis(3000L)
-                .setMinUpdateDistanceMeters(5f)
-                .build()
+    private fun getOrCreateLocationProvider(): LocationProvider {
+        return locationProvider ?: FallbackLocationProvider(
+            preferred = FusedLocationProvider(applicationContext),
+            fallback = AndroidLocationProvider(applicationContext)
+        ).also { locationProvider = it }
+    }
 
-            locationCallback = object : LocationCallback() {
-                override fun onLocationResult(result: LocationResult) {
-                    if (_currentScenarioFlow.value == SimulationScenario.REAL_GPS) {
-                        result.lastLocation?.let { loc ->
-                            enqueueLocationFix(
-                                lat = loc.latitude,
-                                lon = loc.longitude,
-                                speedKmh = if (loc.hasSpeed()) loc.speed * 3.6 else 45.0,
-                                accuracyMeters = if (loc.hasAccuracy()) loc.accuracy else 20f,
-                                timestamp = loc.time
+    @SuppressLint("MissingPermission")
+    private fun startRealLocationUpdates(
+        profile: LocationPollingProfile = LocationPollingProfile.HIGH_PRECISION_APPROACH
+    ) {
+        if (locationCollectionJob?.isActive == true && currentPollingProfile == profile) {
+            return
+        }
+        locationCollectionJob?.cancel()
+        currentPollingProfile = profile
+        val config = AdaptivePollingPolicy.forProfile(profile)
+        val provider = getOrCreateLocationProvider()
+
+        locationCollectionJob = serviceScope.launch {
+            provider.observeLocationUpdates(config).collect { event ->
+                when (event) {
+                    is LocationEvent.ProviderSwitched -> {
+                        activeProviderSource = event.activeSource
+                        android.util.Log.i("NocturneTracking", event.reason)
+                    }
+                    is LocationEvent.Fix -> {
+                        if (_currentScenarioFlow.value == SimulationScenario.REAL_GPS) {
+                            val u = event.update
+                            val accuracy = u.accuracyMeters ?: return@collect
+                            hasReceivedRealFix = true
+                            val measuredSpeedKmh = if (u.speedMetersPerSecond != null) {
+                                u.speedMetersPerSecond * 3.6
+                            } else {
+                                deriveSpeedFromDisplacement(u.latitude, u.longitude, accuracy, u.timestampMs)
+                            }
+                            lastRawLocationForSpeed = RawLocationFix(
+                                lat = u.latitude,
+                                lon = u.longitude,
+                                speedKmh = measuredSpeedKmh,
+                                accuracyMeters = accuracy,
+                                timestamp = u.timestampMs
                             )
+                            enqueueLocationFix(
+                                lat = u.latitude,
+                                lon = u.longitude,
+                                speedKmh = measuredSpeedKmh,
+                                accuracyMeters = accuracy,
+                                timestamp = u.timestampMs
+                            )
+                        }
+                    }
+                    is LocationEvent.Unavailable -> {
+                        when (event.reason) {
+                            LocationFailureReason.PERMISSION_MISSING,
+                            LocationFailureReason.PERMISSION_REVOKED -> {
+                                android.util.Log.w("NocturneTracking", event.message)
+                                reportPermissionRevokedAndStop()
+                            }
+                            LocationFailureReason.PROVIDERS_DISABLED,
+                            LocationFailureReason.PROVIDER_UNAVAILABLE,
+                            LocationFailureReason.HARDWARE_ERROR -> {
+                                android.util.Log.w("NocturneTracking", event.message)
+                                reportProviderUnavailableStatus(event.message)
+                            }
+                            LocationFailureReason.STALE_FIX,
+                            LocationFailureReason.INACCURATE_FIX -> {
+                                android.util.Log.d("NocturneTracking", event.message)
+                            }
                         }
                     }
                 }
             }
-
-            fusedLocationClient?.requestLocationUpdates(
-                locationRequest,
-                locationCallback!!,
-                mainLooper
-            )
-        } catch (e: SecurityException) {
-            android.util.Log.w("NocturneTracking", "Location update denied by system security policies")
-        } catch (e: Exception) {
-            android.util.Log.e("NocturneTracking", "Failed to start location updates")
         }
     }
 
-    private fun stopLocationUpdates() {
-        locationCallback?.let {
-            fusedLocationClient?.removeLocationUpdates(it)
+    private suspend fun reportPermissionRevokedAndStop() {
+        try {
+            val db = NocturneDatabase.getInstance(applicationContext)
+            val journey = db.journeyDao().getActiveJourneyDirect()
+            if (journey != null && journey.status == JourneyStatus.ACTIVE) {
+                db.journeyDao().updateJourney(
+                    journey.copy(
+                        confidence = ConfidenceLevel.UNRELIABLE,
+                        anomalyDetail = "Location permission revoked; live GPS tracking stopped. Grant location access in NOCTURNE to resume."
+                    )
+                )
+                NotificationHelper.createChannels(applicationContext)
+                val notif = NotificationHelper.buildRecoveryPromptNotification(
+                    context = applicationContext,
+                    destinationName = journey.destinationName,
+                    permissionMissing = true
+                )
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                nm?.notify(NotificationHelper.RECOVERY_NOTIFICATION_ID, notif)
+            }
+        } catch (_: Exception) {}
+        kotlinx.coroutines.withContext(Dispatchers.Main) {
+            // Preserve journey as ACTIVE in Room while halting location FGS honestly until user grants permission
+            stopTracking(cancelActiveRoomJourney = false)
         }
-        locationCallback = null
+    }
+
+    private suspend fun reportProviderUnavailableStatus(reason: String) {
+        val db = NocturneDatabase.getInstance(applicationContext)
+        val journey = db.journeyDao().getActiveJourneyDirect() ?: return
+        if (journey.status != JourneyStatus.ACTIVE) return
+        val updated = journey.copy(
+            confidence = ConfidenceLevel.UNRELIABLE,
+            anomalyDetail = reason
+        )
+        db.journeyDao().updateJourney(updated)
+        val notif = NotificationHelper.buildTrackingNotification(
+            context = applicationContext,
+            destinationName = journey.destinationName,
+            etaMinutes = journey.etaMinutesPoint,
+            etaRange = "${journey.etaMinutesLower}-${journey.etaMinutesUpper}m",
+            distanceKm = journey.remainingDistanceKm,
+            statusText = "LOCATION UNAVAILABLE · PAUSED",
+            isGpsStale = true
+        )
+        val notificationManager =
+            getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        notificationManager.notify(NotificationHelper.TRACKING_NOTIFICATION_ID, notif)
+    }
+
+    private fun deriveSpeedFromDisplacement(
+        lat: Double,
+        lon: Double,
+        accuracyMeters: Float,
+        timestampMs: Long
+    ): Double {
+        val prev = lastRawLocationForSpeed ?: return 0.0
+        val dtMs = timestampMs - prev.timestamp
+        if (dtMs !in 2_000L..120_000L) return 0.0
+        if (accuracyMeters > 50f || prev.accuracyMeters > 50f) return 0.0
+        val distKm = GeoMath.calculateDistanceKm(prev.lat, prev.lon, lat, lon)
+        val dtHours = dtMs / 3_600_000.0
+        val speed = distKm / dtHours
+        return if (GeoMath.isValidSpeed(speed)) speed else 0.0
+    }
+
+    private fun stopLocationUpdates() {
+        locationCollectionJob?.cancel()
+        locationCollectionJob = null
+        activeProviderSource = null
     }
 
     fun setScenario(scenario: SimulationScenario) {
         _currentScenarioFlow.value = scenario
         simulationJob?.cancel()
 
-        if (scenario != SimulationScenario.REAL_GPS) {
+        if (scenario == SimulationScenario.REAL_GPS) {
+            if (_isTrackingActive.value) {
+                startRealLocationUpdates(currentPollingProfile)
+            }
+        } else {
+            stopLocationUpdates()
             startSimulationLoop(scenario)
         }
     }
@@ -447,22 +707,54 @@ class NocturneTrackingService : Service() {
         lastAcceptedFixElapsedRealtime = receivedElapsedRealtime
         isMarkedStale = false
 
-        // 1. Separate straight-line distance from route-aware distance
-        val straightLineKm = GeoMath.calculateDistanceKm(
-            fix.lat, fix.lon,
-            journey.destinationLat, journey.destinationLon
-        )
-        // Avoid double-applying circuity when mapped route distance already models highway geometry
-        val effectiveCircuity = if (journey.routeDistanceSource == "MAPPED_ROUTE") {
-            journey.routeCircuityFactor.coerceIn(1.0, 1.15)
+        // 1. Verify persisted/active route geometry (separating road & rail modes) and compute polyline-aware distance
+        val persistedRoute = if (journey.routeDistanceSource == "MAPPED_ROUTE") {
+            db.persistedRouteDao().getRouteForJourney(journey.id)
         } else {
-            journey.routeCircuityFactor
+            null
         }
-        val remainingRouteKm = GeoMath.calculateRouteDistanceKm(
-            fix.lat, fix.lon,
-            journey.destinationLat, journey.destinationLon,
-            circuityFactor = effectiveCircuity
+        val geometryAssessment = RouteIntelligence.assessVerifiedGeometry(
+            transportMode = journey.transportMode,
+            routeDistanceSource = journey.routeDistanceSource,
+            persistedRoute = persistedRoute,
+            activeRouteOption = ActiveRouteHolder.activeRouteOption,
+            activePolylinePoints = ActiveRouteHolder.activePolylinePoints
         )
+        if (geometryAssessment.isUsable) {
+            ActiveRouteHolder.activePolylinePoints = geometryAssessment.polylinePoints
+            ActiveRouteHolder.currentTransportMode = journey.transportMode
+            if (ActiveRouteHolder.activeRouteOption == null && persistedRoute != null) {
+                ActiveRouteHolder.activeRouteOption = RouteOption(
+                    id = "persisted_${persistedRoute.id}",
+                    mode = if (persistedRoute.routeType == "RAIL_CORRIDOR") TransitMode.RAIL_CORRIDOR else TransitMode.HIGHWAY_BUS,
+                    summary = persistedRoute.summary,
+                    distanceKm = persistedRoute.distanceKm,
+                    durationMinutes = persistedRoute.durationMinutes,
+                    distanceSource = DistanceSource.MAPPED_ROUTE,
+                    isApproximate = persistedRoute.routeType != "RAIL_CORRIDOR",
+                    isCached = true,
+                    polylinePoints = geometryAssessment.polylinePoints,
+                    providerName = persistedRoute.providerName,
+                    providerProvenance = persistedRoute.providerProvenance,
+                    verificationStatus = persistedRoute.verificationStatus,
+                    retrievedAtMs = persistedRoute.retrievedAtMs
+                )
+            }
+        } else {
+            ActiveRouteHolder.activePolylinePoints = emptyList()
+        }
+
+        val distanceAssessment = RouteIntelligence.computeRemainingRouteDistance(
+            currentLat = fix.lat,
+            currentLon = fix.lon,
+            destLat = journey.destinationLat,
+            destLon = journey.destinationLon,
+            circuityFactor = journey.routeCircuityFactor,
+            transportMode = journey.transportMode,
+            geometryAssessment = geometryAssessment
+        )
+        val straightLineKm = distanceAssessment.straightLineKm
+        val remainingRouteKm = distanceAssessment.effectiveRemainingKm
 
         // 2. Persist Observation
         val observation = ObservationEntity(
@@ -478,18 +770,39 @@ class NocturneTrackingService : Service() {
 
         val recentObservations = db.observationDao().getRecentObservations(journey.id)
 
-        // 3. Stop-Aware and Route-Aware ETA Calculation
+        // 3. Stop-Aware and Verified-Route-Aware ETA Calculation
         val etaResult = EtaEngine.calculateEta(
             remainingRouteKm = remainingRouteKm,
             straightLineKm = straightLineKm,
             recentObservations = recentObservations,
             lastFixTimestamp = fix.timestamp,
-            isRouteAware = journey.isRouteAware,
-            currentTimeMs = fix.timestamp
+            isRouteAware = geometryAssessment.isUsable,
+            currentTimeMs = fix.timestamp,
+            hasVerifiedRouteGeometry = geometryAssessment.isUsable,
+            geometryLimitationReason = distanceAssessment.limitationNotice,
+            crossTrackOffCorridorKm = distanceAssessment.crossTrackKm,
+            latestAccuracyMeters = fix.accuracyMeters
         )
 
-        // 4. Transparent Anomaly Detection with corridor geometry deviation support
-        val activePolyline = com.example.data.repository.ActiveRouteHolder.activePolylinePoints
+        // Adapt location polling cadence to distance, motion, and GPS state
+        if (_isTrackingActive.value &&
+            _currentScenarioFlow.value == SimulationScenario.REAL_GPS &&
+            locationCollectionJob != null
+        ) {
+            val desiredProfile = AdaptivePollingPolicy.selectProfile(
+                remainingDistanceKm = remainingRouteKm,
+                speedKmh = etaResult.effectiveSpeedKmh,
+                isStationary = etaResult.isStationary,
+                gpsStale = false,
+                hasFixYet = true
+            )
+            if (desiredProfile != currentPollingProfile) {
+                startRealLocationUpdates(desiredProfile)
+            }
+        }
+
+        // 4. Transparent Anomaly Detection with verified corridor geometry deviation support
+        val verifiedPolyline = geometryAssessment.polylinePoints
         val anomalyResult = AnomalyDetector.detectAnomaly(
             currentRemainingKm = remainingRouteKm,
             currentEtaMinutes = etaResult.pointMinutes,
@@ -500,7 +813,8 @@ class NocturneTrackingService : Service() {
             currentLat = fix.lat,
             currentLon = fix.lon,
             currentAccuracyMeters = fix.accuracyMeters,
-            referencePolyline = activePolyline
+            referencePolyline = verifiedPolyline,
+            hasVerifiedRouteGeometry = geometryAssessment.isUsable
         )
 
         // 5. Durable Alarm Evaluation
@@ -535,9 +849,10 @@ class NocturneTrackingService : Service() {
             )
         }
 
-        val eval = com.example.data.repository.ActiveRouteHolder.lastDeviationEvaluation
-        val devStateStr = eval?.state?.name ?: (if (activePolyline.size < 2) "UNAVAILABLE_GEOMETRY" else "NORMAL")
-        val crossTrackKm = eval?.crossTrackDistanceKm ?: 0.0
+        val eval = ActiveRouteHolder.lastDeviationEvaluation
+        val devStateStr = eval?.state?.name
+            ?: (if (!geometryAssessment.isUsable) RouteDeviationState.UNAVAILABLE_GEOMETRY.name else RouteDeviationState.NORMAL.name)
+        val crossTrackKm = eval?.crossTrackDistanceKm ?: distanceAssessment.crossTrackKm
 
         // 6. Persist Updated Journey State Durably in Room (clearing gpsStale on recovery)
         val updatedJourney = journey.copy(
@@ -548,6 +863,7 @@ class NocturneTrackingService : Service() {
             lastFixTimestamp = fix.timestamp,
             remainingDistanceKm = remainingRouteKm,
             straightLineDistanceKm = straightLineKm,
+            isRouteAware = etaResult.isRouteAware,
             etaMinutesPoint = etaResult.pointMinutes,
             etaMinutesLower = etaResult.lowerMinutes,
             etaMinutesUpper = etaResult.upperMinutes,
@@ -584,6 +900,8 @@ class NocturneTrackingService : Service() {
         stopLocationUpdates()
         simulationJob?.cancel()
         watchdogJob?.cancel()
+        telemetryChannel.close()
+        serviceScope.cancel()
         _isTrackingActive.value = false
         super.onDestroy()
     }
@@ -604,4 +922,15 @@ class NocturneTrackingService : Service() {
 
     @VisibleForTesting
     fun getFixGenerationForTest(): Long = fixGeneration.get()
+
+    @VisibleForTesting
+    fun setLocationProviderForTest(provider: LocationProvider) {
+        locationProvider = provider
+    }
+
+    @VisibleForTesting
+    fun getCurrentPollingProfileForTest(): LocationPollingProfile = currentPollingProfile
+
+    @VisibleForTesting
+    fun getActiveProviderSourceForTest(): LocationProviderSource? = activeProviderSource
 }

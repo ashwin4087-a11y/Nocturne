@@ -25,7 +25,8 @@ object AnomalyDetector {
         currentLat: Double? = null,
         currentLon: Double? = null,
         currentAccuracyMeters: Float = 20f,
-        referencePolyline: List<Pair<Double, Double>> = emptyList()
+        referencePolyline: List<Pair<Double, Double>> = emptyList(),
+        hasVerifiedRouteGeometry: Boolean? = null
     ): AnomalyDetectionResult {
         // 1. Check for Stale GPS
         val fixAgeMs = currentTimeMs - lastFixTimestamp
@@ -49,8 +50,24 @@ object AnomalyDetector {
         }
 
         // 3. Check for Persistent Route Deviation
-        // Priority A: Geometry-based cross-track comparison against reference corridor polyline
-        if (currentLat != null && currentLon != null && referencePolyline.size >= 2 && currentRemainingKm > 3.0) {
+        // Priority A: Geometry-based cross-track comparison against verified reference corridor polyline
+        if (hasVerifiedRouteGeometry == false) {
+            val disabledEval = RouteDeviationEvaluator.evaluate(
+                currentLat = currentLat,
+                currentLon = currentLon,
+                currentAccuracyMeters = currentAccuracyMeters,
+                lastFixTimestamp = lastFixTimestamp,
+                currentTimeMs = currentTimeMs,
+                referencePolyline = emptyList(),
+                recentObservations = recentObservations,
+                previousState = com.example.data.repository.ActiveRouteHolder.previousDeviationState,
+                consecutiveOffTrackCount = 0,
+                isGeometryVerified = false
+            )
+            com.example.data.repository.ActiveRouteHolder.previousDeviationState = disabledEval.state
+            com.example.data.repository.ActiveRouteHolder.consecutiveDeviations = 0
+            com.example.data.repository.ActiveRouteHolder.lastDeviationEvaluation = disabledEval
+        } else if (currentLat != null && currentLon != null && referencePolyline.size >= 2 && currentRemainingKm > 3.0) {
             val eval = RouteDeviationEvaluator.evaluate(
                 currentLat = currentLat,
                 currentLon = currentLon,
@@ -60,7 +77,8 @@ object AnomalyDetector {
                 referencePolyline = referencePolyline,
                 recentObservations = recentObservations,
                 previousState = com.example.data.repository.ActiveRouteHolder.previousDeviationState,
-                consecutiveOffTrackCount = com.example.data.repository.ActiveRouteHolder.consecutiveDeviations
+                consecutiveOffTrackCount = com.example.data.repository.ActiveRouteHolder.consecutiveDeviations,
+                isGeometryVerified = true
             )
             com.example.data.repository.ActiveRouteHolder.previousDeviationState = eval.state
             com.example.data.repository.ActiveRouteHolder.consecutiveDeviations = eval.consecutiveFixCount
@@ -74,7 +92,7 @@ object AnomalyDetector {
                     confidenceImpact = ConfidenceLevel.LOW
                 )
             }
-        } else if (recentObservations.size >= 4 && currentRemainingKm > 5.0) {
+        } else if (hasVerifiedRouteGeometry == null && recentObservations.size >= 4 && currentRemainingKm > 5.0) {
             // Priority B: Trajectory distance heuristic fallback
             val dist0 = recentObservations[0].distanceToDestKm
             val dist1 = recentObservations[1].distanceToDestKm

@@ -98,11 +98,24 @@ fun DestinationPickerScreen(
     val selectedRoute by viewModel.selectedRoute.collectAsState()
     val isStarting by viewModel.isStartingJourney.collectAsState()
 
-    var manualLat by remember { mutableStateOf("8.7290") }
-    var manualLon by remember { mutableStateOf("77.7126") }
-    var manualName by remember { mutableStateOf("Tirunelveli Junction") }
+    var manualLat by remember { mutableStateOf("") }
+    var manualLon by remember { mutableStateOf("") }
+    var manualName by remember { mutableStateOf("") }
     var showManualCoords by remember { mutableStateOf(false) }
     var selectedBuffer by remember { mutableIntStateOf(defaultBufferMinutes) }
+
+    val selectedOrigin by viewModel.selectedOrigin.collectAsState()
+    val originStatusMessage by viewModel.originStatusMessage.collectAsState()
+    val originSearchQuery by viewModel.originSearchQuery.collectAsState()
+    val originSearchState by viewModel.originSearchState.collectAsState()
+    val recentCachedPlaces by viewModel.recentCachedPlaces.collectAsState()
+    val startJourneyError by viewModel.startJourneyError.collectAsState()
+
+    var showOriginSearch by remember { mutableStateOf(false) }
+    var showOriginManual by remember { mutableStateOf(false) }
+    var originManualName by remember { mutableStateOf("") }
+    var originManualLat by remember { mutableStateOf("") }
+    var originManualLon by remember { mutableStateOf("") }
 
     val bufferOptions = listOf(15, 20, 30, 45, 60)
 
@@ -153,6 +166,247 @@ fun DestinationPickerScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // 0. Origin Selection (Optional GPS or Hub; never hardcoded)
+                item {
+                    HardShadowBox(backgroundColor = theme.surface) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "ORIGIN POINT (OPTIONAL)",
+                                    color = theme.muted,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.sp
+                                )
+                                if (selectedOrigin != null) {
+                                    Text(
+                                        text = "CLEAR",
+                                        color = theme.warnText,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clickable { viewModel.setOrigin(null) }
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = selectedOrigin?.let { "${it.name} (${it.locality})" }
+                                    ?: "Not set — destination-only tracking or tap below to capture current GPS.",
+                                color = if (selectedOrigin != null) theme.ink else theme.muted,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            if (!originStatusMessage.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = originStatusMessage!!,
+                                    color = theme.warnText,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                TactileButton(
+                                    text = "CURRENT GPS",
+                                    onClick = { viewModel.captureCurrentGpsOrigin() },
+                                    isSecondary = true,
+                                    icon = Icons.Default.Navigation,
+                                    testTag = "capture_gps_origin_button",
+                                    minHeight = 40.dp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TactileButton(
+                                    text = if (showOriginSearch) "HIDE ORIGIN" else "SEARCH ORIGIN",
+                                    onClick = { showOriginSearch = !showOriginSearch },
+                                    isSecondary = true,
+                                    icon = Icons.Default.Search,
+                                    testTag = "toggle_origin_search_button",
+                                    minHeight = 40.dp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            if (showOriginSearch) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                OutlinedTextField(
+                                    value = originSearchQuery,
+                                    onValueChange = { viewModel.onOriginSearchQueryChanged(it) },
+                                    placeholder = {
+                                        Text(
+                                            "Origin city, station, or lat, lon",
+                                            fontSize = 12.sp,
+                                            color = theme.muted
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        if (originSearchQuery.isNotEmpty()) {
+                                            IconButton(onClick = { viewModel.clearOriginSearch() }) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Clear,
+                                                    contentDescription = "Clear origin search",
+                                                    tint = theme.muted
+                                                )
+                                            }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = {
+                                        focusManager.clearFocus()
+                                        viewModel.submitOriginSearch()
+                                    }),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("origin_search_input"),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = theme.navy,
+                                        unfocusedBorderColor = theme.border
+                                    )
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    TactileButton(
+                                        text = "SEARCH OSM",
+                                        onClick = {
+                                            focusManager.clearFocus()
+                                            viewModel.submitOriginSearch()
+                                        },
+                                        minHeight = 38.dp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TactileButton(
+                                        text = if (showOriginManual) "HIDE COORDS" else "MANUAL COORDS",
+                                        onClick = { showOriginManual = !showOriginManual },
+                                        isSecondary = true,
+                                        minHeight = 38.dp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                when (val oState = originSearchState) {
+                                    is DestinationSearchState.Searching -> {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = "Searching origin cache & Nominatim...",
+                                            color = theme.muted,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    is DestinationSearchState.Success -> {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        if (!oState.notice.isNullOrBlank()) {
+                                            Text(
+                                                text = oState.notice,
+                                                color = theme.warnText,
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                        }
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            oState.suggestions.take(4).forEach { sug ->
+                                                SuggestionItemCard(
+                                                    suggestion = sug,
+                                                    isSelected = selectedOrigin?.name == sug.name && selectedOrigin?.lat == sug.lat,
+                                                    onSelect = {
+                                                        viewModel.setOrigin(sug)
+                                                        showOriginSearch = false
+                                                        focusManager.clearFocus()
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    is DestinationSearchState.NoResults -> {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = "No cached/OSM origin matched \"${oState.query}\". Press SEARCH OSM or enter manual coordinates.",
+                                            color = theme.warnText,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    is DestinationSearchState.Error -> {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = oState.message,
+                                            color = theme.warnText,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    is DestinationSearchState.Idle -> {}
+                                }
+
+                                if (showOriginManual) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedTextField(
+                                        value = originManualName,
+                                        onValueChange = { originManualName = it },
+                                        label = { Text("Origin Name") },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = originManualLat,
+                                            onValueChange = { originManualLat = it },
+                                            label = { Text("Origin Lat") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = originManualLon,
+                                            onValueChange = { originManualLon = it },
+                                            label = { Text("Origin Lon") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    TactileButton(
+                                        text = "APPLY MANUAL ORIGIN",
+                                        onClick = {
+                                            val lat = originManualLat.trim().toDoubleOrNull()
+                                            val lon = originManualLon.trim().toDoubleOrNull()
+                                            if (originManualName.isNotBlank() && lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                                                viewModel.setOrigin(
+                                                    DestinationSuggestion(
+                                                        id = "manual_origin",
+                                                        name = originManualName.trim(),
+                                                        locality = String.format("%.4f, %.4f", lat, lon),
+                                                        lat = lat,
+                                                        lon = lon,
+                                                        category = "Manual Coordinates",
+                                                        isLocalPreset = false
+                                                    )
+                                                )
+                                                showOriginSearch = false
+                                                focusManager.clearFocus()
+                                            }
+                                        },
+                                        isSecondary = true,
+                                        minHeight = 38.dp,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 1. Destination Search Box
                 item {
                     HardShadowBox(backgroundColor = theme.surface) {
@@ -197,7 +451,10 @@ fun DestinationPickerScreen(
                                 },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                                keyboardActions = KeyboardActions(onSearch = {
+                                    focusManager.clearFocus()
+                                    viewModel.submitDestinationSearch()
+                                }),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("destination_search_input"),
@@ -206,6 +463,31 @@ fun DestinationPickerScreen(
                                     unfocusedBorderColor = theme.border
                                 )
                             )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Typing filters local cache; Search queries OSM Nominatim (max 1/s).",
+                                    color = theme.muted,
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                TactileButton(
+                                    text = "SEARCH",
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        viewModel.submitDestinationSearch()
+                                    },
+                                    testTag = "destination_search_submit_button",
+                                    minHeight = 36.dp,
+                                    modifier = Modifier.width(108.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -228,7 +510,7 @@ fun DestinationPickerScreen(
                                     )
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Text(
-                                        text = "Searching transit hub directory...",
+                                        text = "Searching Room cache & OpenStreetMap...",
                                         fontSize = 12.sp,
                                         fontFamily = FontFamily.Monospace,
                                         color = theme.muted
@@ -240,16 +522,31 @@ fun DestinationPickerScreen(
 
                     is DestinationSearchState.Success -> {
                         item {
-                            Text(
-                                text = "SUGGESTED TRANSIT HUBS (${state.suggestions.size})",
-                                color = theme.muted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Column {
+                                Text(
+                                    text = if (state.isFromCache) {
+                                        "CACHED & LOCAL RESULTS (${state.suggestions.size})"
+                                    } else {
+                                        "SEARCH RESULTS (${state.suggestions.size})"
+                                    },
+                                    color = theme.muted,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (!state.notice.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = state.notice,
+                                        color = theme.warnText,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
                         }
                         items(state.suggestions) { suggestion ->
-                            val isSelected = selectedDestination?.name == suggestion.name
+                            val isSelected = selectedDestination?.name == suggestion.name && selectedDestination?.lat == suggestion.lat
                             SuggestionItemCard(
                                 suggestion = suggestion,
                                 isSelected = isSelected,
@@ -269,7 +566,7 @@ fun DestinationPickerScreen(
                             HardShadowBox(backgroundColor = theme.surface) {
                                 Column(modifier = Modifier.padding(14.dp)) {
                                     Text(
-                                        text = "NO MATCHING HUBS FOUND",
+                                        text = "NO MATCHING PLACES FOUND",
                                         color = theme.warnText,
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
@@ -277,10 +574,21 @@ fun DestinationPickerScreen(
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "No station matched \"${state.query}\". You can select from popular hubs below or enter manual GPS coordinates.",
+                                        text = "No cached hub or result matched \"${state.query}\". Tap SEARCH OSM above to query OpenStreetMap, or enter manual GPS coordinates below.",
                                         color = theme.muted,
                                         fontSize = 11.sp,
                                         lineHeight = 15.sp
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    TactileButton(
+                                        text = "SEARCH OPENSTREETMAP",
+                                        onClick = {
+                                            focusManager.clearFocus()
+                                            viewModel.submitDestinationSearch()
+                                        },
+                                        isSecondary = true,
+                                        minHeight = 38.dp,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
                                 }
                             }
@@ -289,6 +597,29 @@ fun DestinationPickerScreen(
 
                     is DestinationSearchState.Idle -> {
                         if (selectedDestination == null) {
+                            if (recentCachedPlaces.isNotEmpty()) {
+                                item {
+                                    Text(
+                                        text = "RECENT CACHED SEARCHES (${recentCachedPlaces.size})",
+                                        color = theme.muted,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                items(recentCachedPlaces) { cached ->
+                                    SuggestionItemCard(
+                                        suggestion = cached,
+                                        isSelected = false,
+                                        onSelect = {
+                                            viewModel.selectDestination(cached)
+                                            manualName = cached.name
+                                            manualLat = cached.lat.toString()
+                                            manualLon = cached.lon.toString()
+                                        }
+                                    )
+                                }
+                            }
                             item {
                                 Text(
                                     text = "POPULAR TRANSIT DESTINATIONS",
@@ -301,7 +632,7 @@ fun DestinationPickerScreen(
                             items(RoutingRepository.PRESET_TRANSIT_STATIONS.take(6)) { preset ->
                                 SuggestionItemCard(
                                     suggestion = preset,
-                                    isSelected = selectedDestination?.name == preset.name,
+                                    isSelected = false,
                                     onSelect = {
                                         viewModel.selectDestination(preset)
                                         manualName = preset.name
@@ -315,26 +646,56 @@ fun DestinationPickerScreen(
 
                     is DestinationSearchState.Error -> {
                         item {
-                            Text(
-                                text = "Search lookup error: ${state.message}",
-                                color = theme.warnText,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
+                            HardShadowBox(backgroundColor = theme.surface) {
+                                Column(modifier = Modifier.padding(14.dp)) {
+                                    Text(
+                                        text = "GEOCODING UNAVAILABLE",
+                                        color = theme.warnText,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = state.message,
+                                        color = theme.muted,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    TactileButton(
+                                        text = "RETRY SEARCH",
+                                        onClick = { viewModel.submitDestinationSearch() },
+                                        isSecondary = true,
+                                        minHeight = 38.dp,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
                 // 3. Selected Target & Route Discovery Section
-                val activeDest = selectedDestination ?: DestinationSuggestion(
-                    id = "default_hub",
-                    name = manualName,
-                    locality = "Southern Terminus",
-                    lat = manualLat.toDoubleOrNull() ?: 8.7290,
-                    lon = manualLon.toDoubleOrNull() ?: 77.7126,
-                    category = "Transit Terminal",
-                    isLocalPreset = true
-                )
+                val parsedManualLat = manualLat.trim().toDoubleOrNull()
+                val parsedManualLon = manualLon.trim().toDoubleOrNull()
+                val hasValidManualTarget = manualName.isNotBlank() &&
+                    parsedManualLat != null && parsedManualLat in -90.0..90.0 &&
+                    parsedManualLon != null && parsedManualLon in -180.0..180.0
+
+                val activeDest: DestinationSuggestion? = selectedDestination ?: if (hasValidManualTarget) {
+                    DestinationSuggestion(
+                        id = "manual_target",
+                        name = manualName.trim(),
+                        locality = String.format("%.4f, %.4f", parsedManualLat, parsedManualLon),
+                        lat = parsedManualLat!!,
+                        lon = parsedManualLon!!,
+                        category = "Manual Coordinates",
+                        isLocalPreset = false
+                    )
+                } else {
+                    null
+                }
 
                 item {
                     PerforatedTicketSlip {
@@ -360,41 +721,59 @@ fun DestinationPickerScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .background(theme.navyDeep, RoundedCornerShape(2.dp))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = if (activeDest.isLocalPreset) "VERIFIED HUB" else "CUSTOM TARGET",
-                                        color = Color.White,
-                                        fontSize = 9.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                if (activeDest != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .background(theme.navyDeep, RoundedCornerShape(2.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (activeDest.isLocalPreset) "PRESET HUB" else "CUSTOM TARGET",
+                                            color = Color.White,
+                                            fontSize = 9.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
 
-                            Text(
-                                text = activeDest.name,
-                                color = theme.ink,
-                                fontSize = 17.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "${activeDest.locality} • ${activeDest.category}",
-                                color = theme.muted,
-                                fontSize = 12.sp
-                            )
-                            Text(
-                                text = "Coordinates: ${String.format("%.4f", activeDest.lat)}, ${String.format("%.4f", activeDest.lon)}",
-                                color = theme.warnText,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
+                            if (activeDest != null) {
+                                Text(
+                                    text = activeDest.name,
+                                    color = theme.ink,
+                                    fontSize = 17.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "${activeDest.locality} • ${activeDest.category}",
+                                    color = theme.muted,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = "Coordinates: ${String.format("%.4f", activeDest.lat)}, ${String.format("%.4f", activeDest.lon)}",
+                                    color = theme.warnText,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            } else {
+                                Text(
+                                    text = "NO DESTINATION SELECTED",
+                                    color = theme.warnText,
+                                    fontSize = 14.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Search above, select a transit hub, or enter valid manual coordinates below.",
+                                    color = theme.muted,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
                 }
@@ -436,7 +815,7 @@ fun DestinationPickerScreen(
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
-                                            text = "Querying Google Routes API & corridor circuity modeling.",
+                                            text = "Computing corridor options & local route cache.",
                                             color = theme.muted,
                                             fontSize = 11.sp
                                         )
@@ -721,20 +1100,63 @@ fun DestinationPickerScreen(
                                         )
                                     )
                                 }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                TactileButton(
+                                    text = "APPLY MANUAL DESTINATION",
+                                    onClick = {
+                                        if (hasValidManualTarget) {
+                                            viewModel.selectDestination(
+                                                DestinationSuggestion(
+                                                    id = "manual_target",
+                                                    name = manualName.trim(),
+                                                    locality = String.format("%.4f, %.4f", parsedManualLat, parsedManualLon),
+                                                    lat = parsedManualLat!!,
+                                                    lon = parsedManualLon!!,
+                                                    category = "Manual Coordinates",
+                                                    isLocalPreset = false
+                                                )
+                                            )
+                                            focusManager.clearFocus()
+                                        }
+                                    },
+                                    isSecondary = true,
+                                    minHeight = 40.dp,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             }
                         }
                     }
                 }
 
-                // 8. Start Journey Button (with Debounce & Duplicate Prevention)
+                // 8. Start Journey Button (with Validation, Debounce & Duplicate Prevention)
+                if (!startJourneyError.isNullOrBlank()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(theme.warnBg, RoundedCornerShape(2.dp))
+                                .border(1.dp, theme.warn, RoundedCornerShape(2.dp))
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = startJourneyError!!,
+                                color = theme.warnText,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
                 item {
-                    val finalDestName = activeDest.name.trim().take(100)
-                    val finalLat = activeDest.lat
-                    val finalLon = activeDest.lon
-                    val isLatValid = finalLat in -90.0..90.0
-                    val isLonValid = finalLon in -180.0..180.0
+                    val finalDestName = activeDest?.name?.trim()?.take(100) ?: ""
+                    val finalLat = activeDest?.lat ?: Double.NaN
+                    val finalLon = activeDest?.lon ?: Double.NaN
+                    val isLatValid = !finalLat.isNaN() && finalLat in -90.0..90.0
+                    val isLonValid = !finalLon.isNaN() && finalLon in -180.0..180.0
                     val isNameValid = finalDestName.isNotBlank()
-                    val canStart = isNameValid && isLatValid && isLonValid && !isStarting
+                    val canStart = activeDest != null && isNameValid && isLatValid && isLonValid && !isStarting
 
                     val effectiveCircuity = selectedRoute?.mode?.circuityFactor ?: 1.25
                     val effectiveSource = selectedRoute?.distanceSource?.name ?: DistanceSource.ESTIMATED_ROUTE.name

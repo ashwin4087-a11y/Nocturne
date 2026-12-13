@@ -5,6 +5,17 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+data class PolylineProjection(
+    val segmentIndex: Int,
+    val segmentFraction: Double,
+    val projectedLat: Double,
+    val projectedLon: Double,
+    val crossTrackKm: Double,
+    val remainingAlongPolylineKm: Double,
+    val totalPolylineKm: Double,
+    val progressFraction: Double
+)
+
 object GeoMath {
     private const val EARTH_RADIUS_KM = 6371.0
 
@@ -155,6 +166,102 @@ object GeoMath {
         }
         return minDistance
     }
+
+    /**
+     * Projects (pLat, pLon) onto the closest segment of a valid polyline and computes the
+     * remaining distance along the curve from that projection to the final polyline vertex.
+     * Returns null when the position or polyline is invalid or has fewer than 2 points.
+     */
+    fun projectOntoPolyline(
+        pLat: Double,
+        pLon: Double,
+        polyline: List<Pair<Double, Double>>
+    ): PolylineProjection? {
+        if (!isValidCoordinate(pLat, pLon) || polyline.size < 2) return null
+        if (polyline.any { !isValidCoordinate(it.first, it.second) }) return null
+
+        val segCount = polyline.size - 1
+        val segLengths = DoubleArray(segCount)
+        var totalKm = 0.0
+        for (i in 0 until segCount) {
+            val len = calculateDistanceKm(
+                polyline[i].first, polyline[i].second,
+                polyline[i + 1].first, polyline[i + 1].second
+            )
+            segLengths[i] = len
+            totalKm += len
+        }
+        if (totalKm <= 0.0 || totalKm.isNaN() || totalKm.isInfinite()) return null
+
+        val suffixRemainingKm = DoubleArray(polyline.size)
+        for (i in segCount - 1 downTo 0) {
+            suffixRemainingKm[i] = suffixRemainingKm[i + 1] + segLengths[i]
+        }
+
+        var bestSegIdx = 0
+        var bestT = 0.0
+        var bestProjLat = polyline[0].first
+        var bestProjLon = polyline[0].second
+        var minCrossTrackKm = Double.MAX_VALUE
+
+        for (i in 0 until segCount) {
+            val aLat = polyline[i].first
+            val aLon = polyline[i].second
+            val bLat = polyline[i + 1].first
+            val bLon = polyline[i + 1].second
+
+            val t = if (segLengths[i] < 0.001) {
+                0.0
+            } else {
+                val cosLat = cos(Math.toRadians((aLat + bLat) / 2.0))
+                val bx = (bLon - aLon) * (111.32 * cosLat)
+                val by = (bLat - aLat) * 110.574
+                val px = (pLon - aLon) * (111.32 * cosLat)
+                val py = (pLat - aLat) * 110.574
+                val ab2 = bx * bx + by * by
+                if (ab2 < 1e-6) 0.0 else ((px * bx + py * by) / ab2).coerceIn(0.0, 1.0)
+            }
+
+            val projLat = aLat + t * (bLat - aLat)
+            val projLon = aLon + t * (bLon - aLon)
+            val dKm = calculateDistanceKm(pLat, pLon, projLat, projLon)
+            if (dKm < minCrossTrackKm) {
+                minCrossTrackKm = dKm
+                bestSegIdx = i
+                bestT = t
+                bestProjLat = projLat
+                bestProjLon = projLon
+            }
+        }
+
+        val remInBestSeg = calculateDistanceKm(
+            bestProjLat, bestProjLon,
+            polyline[bestSegIdx + 1].first, polyline[bestSegIdx + 1].second
+        )
+        val remainingKm = (remInBestSeg + suffixRemainingKm[bestSegIdx + 1]).coerceIn(0.0, totalKm)
+        val progressFraction = ((totalKm - remainingKm) / totalKm).coerceIn(0.0, 1.0)
+
+        return PolylineProjection(
+            segmentIndex = bestSegIdx,
+            segmentFraction = bestT,
+            projectedLat = bestProjLat,
+            projectedLon = bestProjLon,
+            crossTrackKm = minCrossTrackKm,
+            remainingAlongPolylineKm = remainingKm,
+            totalPolylineKm = totalKm,
+            progressFraction = progressFraction
+        )
+    }
+
+    /**
+     * Convenience helper returning remaining route distance along a polyline in kilometers,
+     * or null if projection is unavailable.
+     */
+    fun calculateRemainingDistanceAlongPolylineKm(
+        pLat: Double,
+        pLon: Double,
+        polyline: List<Pair<Double, Double>>
+    ): Double? = projectOntoPolyline(pLat, pLon, polyline)?.remainingAlongPolylineKm
 
     /**
      * Decodes standard Google Encoded Polyline algorithm format string into coordinate pairs.

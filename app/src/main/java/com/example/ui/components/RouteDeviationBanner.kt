@@ -45,10 +45,10 @@ fun RouteDeviationBanner(
 ) {
     val theme = NocturneTheme.colors
 
-    // Derive current deviation state safely
+    // Derive current deviation state safely — unmapped routes must never claim corridor alignment
     val devState = when {
         journey.gpsStale -> RouteDeviationState.STALE_GPS
-        journey.referenceRouteSummary == null && journey.routeDistanceSource != "MAPPED_ROUTE" -> RouteDeviationState.UNAVAILABLE_GEOMETRY
+        journey.routeDistanceSource != "MAPPED_ROUTE" -> RouteDeviationState.UNAVAILABLE_GEOMETRY
         else -> try {
             RouteDeviationState.valueOf(journey.deviationState)
         } catch (e: Exception) {

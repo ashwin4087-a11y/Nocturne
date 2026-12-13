@@ -45,6 +45,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,10 +62,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.DestinationSuggestion
 import com.example.data.model.ExtractedTicket
 import com.example.data.model.JourneyEntity
 import com.example.data.repository.RoutingRepository
 import com.example.data.ticket.TicketImportManager
+import com.example.engine.GeoMath
+import com.example.engine.TicketParser
 import com.example.ui.theme.NocturneTheme
 import kotlinx.coroutines.launch
 
@@ -83,6 +87,7 @@ fun SmartTicketImportSheet(
         scheduledArrivalMs: Long?,
         originName: String?
     ) -> Unit,
+    onLookupDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
     initialSharedText: String? = null
 ) {
     val context = LocalContext.current
@@ -102,17 +107,29 @@ fun SmartTicketImportSheet(
     var editedPnr by remember { mutableStateOf("") }
     var editedScheduledTime by remember { mutableStateOf("") }
     var editedBufferMinutes by remember { mutableIntStateOf(30) }
+    var editedLat by remember { mutableStateOf("") }
+    var editedLon by remember { mutableStateOf("") }
+    var isLookingUpCoords by remember { mutableStateOf(false) }
+    var coordLookupMessage by remember { mutableStateOf<String?>(null) }
+
+    fun applyParsedTicket(res: ExtractedTicket) {
+        extractedTicket = res
+        editedDestination = res.destination ?: ""
+        editedOrigin = res.origin ?: ""
+        editedMode = res.transportMode
+        editedPnr = res.pnr ?: ""
+        editedScheduledTime = res.scheduledArrivalTimeStr ?: ""
+        coordLookupMessage = null
+        val matched = resolvePresetDestination(editedDestination)
+        editedLat = matched?.lat?.toString() ?: ""
+        editedLon = matched?.lon?.toString() ?: ""
+    }
 
     // Automatically parse if shared text was provided
-    remember(initialSharedText) {
+    LaunchedEffect(initialSharedText) {
         if (!initialSharedText.isNullOrBlank()) {
             val res = TicketImportManager.extractFromText(initialSharedText)
-            extractedTicket = res
-            editedDestination = res.destination ?: ""
-            editedOrigin = res.origin ?: ""
-            editedMode = res.transportMode
-            editedPnr = res.pnr ?: ""
-            editedScheduledTime = res.scheduledArrivalTimeStr ?: ""
+            applyParsedTicket(res)
         }
     }
 
@@ -125,12 +142,7 @@ fun SmartTicketImportSheet(
                 isProcessing = true
                 try {
                     val result = TicketImportManager.extractFromPdf(context, uri)
-                    extractedTicket = result
-                    editedDestination = result.destination ?: ""
-                    editedOrigin = result.origin ?: ""
-                    editedMode = result.transportMode
-                    editedPnr = result.pnr ?: ""
-                    editedScheduledTime = result.scheduledArrivalTimeStr ?: ""
+                    applyParsedTicket(result)
                 } finally {
                     isProcessing = false
                 }
@@ -147,12 +159,7 @@ fun SmartTicketImportSheet(
                 isProcessing = true
                 try {
                     val result = TicketImportManager.extractFromImage(context, uri)
-                    extractedTicket = result
-                    editedDestination = result.destination ?: ""
-                    editedOrigin = result.origin ?: ""
-                    editedMode = result.transportMode
-                    editedPnr = result.pnr ?: ""
-                    editedScheduledTime = result.scheduledArrivalTimeStr ?: ""
+                    applyParsedTicket(result)
                 } finally {
                     isProcessing = false
                 }
@@ -344,12 +351,7 @@ fun SmartTicketImportSheet(
                         onClick = {
                             if (rawInputText.isNotBlank()) {
                                 val result = TicketImportManager.extractFromText(rawInputText)
-                                extractedTicket = result
-                                editedDestination = result.destination ?: ""
-                                editedOrigin = result.origin ?: ""
-                                editedMode = result.transportMode
-                                editedPnr = result.pnr ?: ""
-                                editedScheduledTime = result.scheduledArrivalTimeStr ?: ""
+                                applyParsedTicket(result)
                             } else {
                                 Toast.makeText(context, "Please enter ticket text", Toast.LENGTH_SHORT).show()
                             }
@@ -447,7 +449,14 @@ fun SmartTicketImportSheet(
                 Text(text = "DESTINATION STATION / DROP-OFF:", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                 OutlinedTextField(
                     value = editedDestination,
-                    onValueChange = { editedDestination = it },
+                    onValueChange = { newVal ->
+                        editedDestination = newVal
+                        val matched = resolvePresetDestination(newVal)
+                        if (matched != null) {
+                            editedLat = matched.lat.toString()
+                            editedLon = matched.lon.toString()
+                        }
+                    },
                     placeholder = { Text("e.g. Tirunelveli Junction", color = theme.muted) },
                     modifier = Modifier.fillMaxWidth().testTag("ticket_edit_destination"),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -457,6 +466,101 @@ fun SmartTicketImportSheet(
                         unfocusedTextColor = theme.ink
                     )
                 )
+
+                val resolvedLat = editedLat.trim().toDoubleOrNull()
+                val resolvedLon = editedLon.trim().toDoubleOrNull()
+                val hasValidCoords = resolvedLat != null && resolvedLon != null && GeoMath.isValidCoordinate(resolvedLat, resolvedLon)
+
+                if (!hasValidCoords) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "COORDINATES REQUIRED (NOT IN OFFLINE HUB DIRECTORY):",
+                        color = theme.warnText,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "DESTINATION COORDINATES:",
+                        color = theme.muted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = editedLat,
+                        onValueChange = { editedLat = it },
+                        placeholder = { Text("Lat (e.g. 13.0827)", color = theme.muted, fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = theme.warn,
+                            unfocusedBorderColor = theme.border,
+                            focusedTextColor = theme.ink,
+                            unfocusedTextColor = theme.ink
+                        )
+                    )
+                    OutlinedTextField(
+                        value = editedLon,
+                        onValueChange = { editedLon = it },
+                        placeholder = { Text("Lon (e.g. 80.2707)", color = theme.muted, fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = theme.warn,
+                            unfocusedBorderColor = theme.border,
+                            focusedTextColor = theme.ink,
+                            unfocusedTextColor = theme.ink
+                        )
+                    )
+                }
+
+                if (onLookupDestination != null && editedDestination.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TactileButton(
+                        text = if (isLookingUpCoords) "LOOKING UP VIA OSM..." else "LOOKUP COORDINATES (CACHE / OSM)",
+                        onClick = {
+                            if (!isLookingUpCoords) {
+                                scope.launch {
+                                    isLookingUpCoords = true
+                                    coordLookupMessage = null
+                                    val result = onLookupDestination(editedDestination)
+                                    isLookingUpCoords = false
+                                    if (result.isSuccess) {
+                                        val found = result.getOrNull()
+                                        if (found != null) {
+                                            editedLat = found.lat.toString()
+                                            editedLon = found.lon.toString()
+                                            coordLookupMessage = "Resolved: ${found.name} (${found.locality})"
+                                        } else {
+                                            coordLookupMessage = "No OSM match for '$editedDestination'. Enter coordinates manually."
+                                        }
+                                    } else {
+                                        coordLookupMessage = result.exceptionOrNull()?.message
+                                            ?: "Coordinate lookup failed. Enter lat/lon manually."
+                                    }
+                                }
+                            }
+                        },
+                        isSecondary = true,
+                        minHeight = 40.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (!coordLookupMessage.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = coordLookupMessage!!,
+                        color = if (hasValidCoords) theme.okText else theme.warnText,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -583,17 +687,29 @@ fun SmartTicketImportSheet(
                             Toast.makeText(context, "Destination required", Toast.LENGTH_SHORT).show()
                             return@TactileButton
                         }
+                        if (!hasValidCoords) {
+                            Toast.makeText(context, "Valid destination latitude/longitude required", Toast.LENGTH_LONG).show()
+                            return@TactileButton
+                        }
+
+                        val resolvedEpochMs = if (editedScheduledTime.isNotBlank()) {
+                            TicketParser.parseTimeToTimestamp(editedScheduledTime) ?: ticket.scheduledArrivalEpochMs
+                        } else {
+                            null
+                        }
 
                         if (activeJourney != null) {
                             showOverwriteDialog = true
                         } else {
                             executeConfirmation(
                                 editedDestination = editedDestination,
+                                destLat = resolvedLat!!,
+                                destLon = resolvedLon!!,
                                 editedOrigin = editedOrigin,
                                 editedMode = editedMode,
                                 editedPnr = editedPnr,
                                 editedBufferMinutes = editedBufferMinutes,
-                                scheduledEpochMs = ticket.scheduledArrivalEpochMs,
+                                scheduledEpochMs = resolvedEpochMs,
                                 onConfirmTicket = onConfirmTicket
                             )
                         }
@@ -640,13 +756,26 @@ fun SmartTicketImportSheet(
                     text = "REPLACE ACTIVE JOURNEY",
                     onClick = {
                         showOverwriteDialog = false
+                        val lat = editedLat.trim().toDoubleOrNull()
+                        val lon = editedLon.trim().toDoubleOrNull()
+                        if (lat == null || lon == null || !GeoMath.isValidCoordinate(lat, lon)) {
+                            Toast.makeText(context, "Valid destination latitude/longitude required", Toast.LENGTH_LONG).show()
+                            return@TactileButton
+                        }
+                        val resolvedEpochMs = if (editedScheduledTime.isNotBlank()) {
+                            TicketParser.parseTimeToTimestamp(editedScheduledTime) ?: extractedTicket?.scheduledArrivalEpochMs
+                        } else {
+                            null
+                        }
                         executeConfirmation(
                             editedDestination = editedDestination,
+                            destLat = lat,
+                            destLon = lon,
                             editedOrigin = editedOrigin,
                             editedMode = editedMode,
                             editedPnr = editedPnr,
                             editedBufferMinutes = editedBufferMinutes,
-                            scheduledEpochMs = extractedTicket?.scheduledArrivalEpochMs,
+                            scheduledEpochMs = resolvedEpochMs,
                             onConfirmTicket = onConfirmTicket
                         )
                     },
@@ -664,8 +793,18 @@ fun SmartTicketImportSheet(
     }
 }
 
+private fun resolvePresetDestination(name: String): com.example.data.model.DestinationSuggestion? {
+    val lower = name.trim().lowercase()
+    if (lower.isEmpty()) return null
+    return RoutingRepository.PRESET_TRANSIT_STATIONS.firstOrNull {
+        it.name.lowercase().contains(lower) || lower.contains(it.name.lowercase())
+    }
+}
+
 private fun executeConfirmation(
     editedDestination: String,
+    destLat: Double,
+    destLon: Double,
     editedOrigin: String,
     editedMode: String,
     editedPnr: String,
@@ -682,17 +821,8 @@ private fun executeConfirmation(
         originName: String?
     ) -> Unit
 ) {
-    // Resolve coordinates from built-in preset station catalog if match found, else default
-    val lower = editedDestination.lowercase()
-    val matched = RoutingRepository.PRESET_TRANSIT_STATIONS.firstOrNull {
-        it.name.lowercase().contains(lower) || lower.contains(it.name.lowercase())
-    }
-
-    val destLat = matched?.lat ?: 8.7290 // Tirunelveli fallback
-    val destLon = matched?.lon ?: 77.7126
-
     onConfirmTicket(
-        editedDestination,
+        editedDestination.trim(),
         destLat,
         destLon,
         editedBufferMinutes,

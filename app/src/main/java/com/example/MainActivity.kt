@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -10,6 +11,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,9 +19,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.example.data.db.NocturneDatabase
+import com.example.data.model.DestinationSuggestion
 import com.example.data.model.ThemePreference
 import com.example.data.repository.JourneyRepository
+import com.example.data.repository.RoutingRepository
 import com.example.data.repository.UserSettingsRepository
+import com.example.routing.NominatimGeocodingProvider
+import com.example.routing.OsmRailProvider
+import com.example.routing.OsrmRoadRoutingProvider
 import com.example.ui.screens.ActiveJourneyScreen
 import com.example.ui.screens.DestinationPickerScreen
 import com.example.ui.screens.HomeScreen
@@ -42,25 +49,35 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: NocturneViewModel by viewModels {
         val app = application as? NocturneApplication
-        val journeyRepo = app?.journeyRepository ?: run {
-            val db = NocturneDatabase.getInstance(applicationContext)
-            JourneyRepository(db.journeyDao(), db.observationDao())
-        }
+        val db = app?.database ?: NocturneDatabase.getInstance(applicationContext)
+        val journeyRepo = app?.journeyRepository ?: JourneyRepository(
+            journeyDao = db.journeyDao(),
+            observationDao = db.observationDao(),
+            persistedRouteDao = db.persistedRouteDao()
+        )
+        val routingRepo = app?.routingRepository ?: RoutingRepository(
+            geocodingProvider = NominatimGeocodingProvider(),
+            roadRoutingProvider = OsrmRoadRoutingProvider(),
+            railDataProvider = OsmRailProvider(),
+            cachedPlaceDao = db.cachedPlaceDao(),
+            persistedRouteDao = db.persistedRouteDao()
+        )
         val settingsRepo = app?.userSettingsRepository ?: UserSettingsRepository(applicationContext)
         NocturneViewModel.Factory(
             applicationContext,
             journeyRepo,
-            settingsRepo
+            settingsRepo,
+            routingRepo
         )
     }
+
+    private var pendingSharedText by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val sharedText = if (intent?.action == android.content.Intent.ACTION_SEND) {
-            intent.getStringExtra(android.content.Intent.EXTRA_TEXT)
-        } else null
+        pendingSharedText = extractSharedText(intent)
 
         setContent {
             val themePref by viewModel.themePreference.collectAsState()
@@ -72,9 +89,27 @@ class MainActivity : ComponentActivity() {
 
             MyApplicationTheme(darkTheme = isDark) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    NocturneApp(viewModel = viewModel, initialSharedTicketText = sharedText)
+                    NocturneApp(
+                        viewModel = viewModel,
+                        initialSharedTicketText = pendingSharedText,
+                        onSharedTicketConsumed = { pendingSharedText = null }
+                    )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractSharedText(intent)?.let { pendingSharedText = it }
+    }
+
+    private fun extractSharedText(intent: Intent?): String? {
+        return if (intent?.action == Intent.ACTION_SEND) {
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+        } else {
+            null
         }
     }
 
@@ -87,14 +122,18 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun NocturneApp(
     viewModel: NocturneViewModel,
-    initialSharedTicketText: String? = null
+    initialSharedTicketText: String? = null,
+    onSharedTicketConsumed: () -> Unit = {}
 ) {
     val activeJourney by viewModel.activeJourney.collectAsState()
+    val activeJourneyRouteMeta by viewModel.activeJourneyRouteMeta.collectAsState()
+    val activeJourneyPolyline by viewModel.activeJourneyPolyline.collectAsState()
     val journeyHistory by viewModel.journeyHistory.collectAsState()
     val readinessItems by viewModel.readinessState.collectAsState()
     val themePref by viewModel.themePreference.collectAsState()
     val currentScenario by viewModel.currentScenario.collectAsState()
     val isExactAlarmPermitted by viewModel.isExactAlarmPermitted.collectAsState()
+    val trackingRecoveryNotice by viewModel.trackingRecoveryNotice.collectAsState()
 
     val initialScreen = if (viewModel.isOnboardingCompleted()) {
         if (activeJourney != null) ScreenState.ACTIVE_JOURNEY else ScreenState.HOME
@@ -103,6 +142,31 @@ fun NocturneApp(
     }
 
     var currentScreen by remember { mutableStateOf(initialScreen) }
+    var hasAutoRestoredActiveScreen by remember { mutableStateOf(activeJourney != null) }
+
+    LaunchedEffect(activeJourney) {
+        if (activeJourney != null) {
+            if (!hasAutoRestoredActiveScreen && viewModel.isOnboardingCompleted() && currentScreen == ScreenState.HOME) {
+                currentScreen = ScreenState.ACTIVE_JOURNEY
+            }
+            hasAutoRestoredActiveScreen = true
+            viewModel.reconcileActiveJourneyOnAppOpen()
+        } else {
+            hasAutoRestoredActiveScreen = false
+            if (currentScreen == ScreenState.ACTIVE_JOURNEY) {
+                currentScreen = ScreenState.HOME
+            }
+        }
+    }
+
+    LaunchedEffect(initialSharedTicketText) {
+        if (!initialSharedTicketText.isNullOrBlank()) {
+            if (!viewModel.isOnboardingCompleted()) {
+                viewModel.setOnboardingCompleted(true)
+            }
+            currentScreen = ScreenState.HOME
+        }
+    }
 
     val handleConfirmImportedTicket: (String, Double, Double, Int, String, String?, Long?, String?) -> Unit = { name, lat, lon, buffer, mode, pnr, schedMs, origin ->
         val circuity = when (mode.uppercase()) {
@@ -121,9 +185,14 @@ fun NocturneApp(
             transportMode = mode,
             ticketPnr = pnr,
             scheduledArrivalTimestamp = schedMs,
-            originName = origin
+            originName = origin,
+            replaceExisting = (activeJourney != null),
+            onStarted = { currentScreen = ScreenState.ACTIVE_JOURNEY }
         )
-        currentScreen = ScreenState.ACTIVE_JOURNEY
+    }
+
+    val handleLookupTicketDestination: suspend (String) -> Result<DestinationSuggestion?> = { query ->
+        viewModel.resolvePlaceForTicket(query)
     }
 
     when (currentScreen) {
@@ -145,7 +214,10 @@ fun NocturneApp(
                 onNavigateToReadiness = { currentScreen = ScreenState.READINESS_CHECK },
                 onNavigateToSettings = { currentScreen = ScreenState.SETTINGS },
                 onEndJourney = { viewModel.endJourney(completed = false) },
-                onConfirmImportedTicket = handleConfirmImportedTicket
+                onConfirmImportedTicket = handleConfirmImportedTicket,
+                onLookupTicketDestination = handleLookupTicketDestination,
+                initialSharedTicketText = initialSharedTicketText,
+                onSharedTicketConsumed = onSharedTicketConsumed
             )
         }
 
@@ -163,9 +235,9 @@ fun NocturneApp(
                         wakeUpBufferMinutes = buffer,
                         circuityFactor = circuity,
                         routeDistanceSource = distanceSource,
-                        referenceRouteSummary = routeSummary
+                        referenceRouteSummary = routeSummary,
+                        onStarted = { currentScreen = ScreenState.ACTIVE_JOURNEY }
                     )
-                    currentScreen = ScreenState.ACTIVE_JOURNEY
                 }
             )
         }
@@ -176,6 +248,9 @@ fun NocturneApp(
                 ActiveJourneyScreen(
                     journey = activeJourney!!,
                     currentScenario = currentScenario,
+                    persistedPolylinePoints = activeJourneyPolyline,
+                    persistedRouteMeta = activeJourneyRouteMeta,
+                    recoveryNotice = trackingRecoveryNotice,
                     onBack = { currentScreen = ScreenState.HOME },
                     onEndJourney = {
                         viewModel.endJourney(completed = false)
@@ -188,7 +263,8 @@ fun NocturneApp(
                         viewModel.triggerTestAlarm()
                     },
                     isExactAlarmPermitted = isExactAlarmPermitted,
-                    onConfirmImportedTicket = handleConfirmImportedTicket
+                    onConfirmImportedTicket = handleConfirmImportedTicket,
+                    onLookupTicketDestination = handleLookupTicketDestination
                 )
             } else {
                 HomeScreen(
@@ -199,7 +275,8 @@ fun NocturneApp(
                     onNavigateToReadiness = { currentScreen = ScreenState.READINESS_CHECK },
                     onNavigateToSettings = { currentScreen = ScreenState.SETTINGS },
                     onEndJourney = {},
-                    onConfirmImportedTicket = handleConfirmImportedTicket
+                    onConfirmImportedTicket = handleConfirmImportedTicket,
+                    onLookupTicketDestination = handleLookupTicketDestination
                 )
             }
         }

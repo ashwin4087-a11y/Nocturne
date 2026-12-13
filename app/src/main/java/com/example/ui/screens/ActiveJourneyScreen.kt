@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.AnomalyType
 import com.example.data.model.ConfidenceLevel
+import com.example.data.model.DestinationSuggestion
 import com.example.data.model.JourneyEntity
 import com.example.data.model.SimulationScenario
 import com.example.ui.components.DraftingGridBackground
@@ -90,6 +91,10 @@ fun ActiveJourneyScreen(
         scheduledArrivalMs: Long?,
         originName: String?
     ) -> Unit)? = null,
+    onLookupTicketDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
+    persistedPolylinePoints: List<Pair<Double, Double>> = emptyList(),
+    persistedRouteMeta: com.example.data.model.PersistedRouteEntity? = null,
+    recoveryNotice: String? = null,
     modifier: Modifier = Modifier
 ) {
     val theme = NocturneTheme.colors
@@ -111,8 +116,20 @@ fun ActiveJourneyScreen(
     }
 
     var showTicketSheet by remember { mutableStateOf(false) }
-    val polylinePoints = remember(journey.destinationLat, journey.destinationLon) {
-        com.example.data.repository.ActiveRouteHolder.activePolylinePoints
+    val polylinePoints = remember(
+        journey.id,
+        journey.routeDistanceSource,
+        journey.destinationLat,
+        journey.destinationLon,
+        persistedPolylinePoints
+    ) {
+        if (journey.routeDistanceSource == "MAPPED_ROUTE") {
+            persistedPolylinePoints.takeIf { it.size >= 2 }
+                ?: com.example.data.repository.ActiveRouteHolder.activePolylinePoints.takeIf { it.size >= 2 }
+                ?: emptyList()
+        } else {
+            emptyList()
+        }
     }
 
     DraftingGridBackground(modifier = modifier) {
@@ -183,6 +200,15 @@ fun ActiveJourneyScreen(
                         }
                     }
 
+                    if (!recoveryNotice.isNullOrBlank()) {
+                        item {
+                            HazardStripeBanner(
+                                text = recoveryNotice,
+                                isCritical = true
+                            )
+                        }
+                    }
+
                     // 1. Visual Route Deviation Alert Component
                     item {
                         RouteDeviationBanner(journey = journey)
@@ -194,6 +220,15 @@ fun ActiveJourneyScreen(
                             journey = journey,
                             polylinePoints = polylinePoints
                         )
+                    }
+
+                    if (persistedRouteMeta != null) {
+                        item {
+                            VerifiedRouteProvenanceCard(
+                                persistedRouteMeta = persistedRouteMeta,
+                                pointCount = polylinePoints.size
+                            )
+                        }
                     }
 
                     // 3. Ticket Timetable & Booking Details (if present)
@@ -583,6 +618,7 @@ fun ActiveJourneyScreen(
         if (showTicketSheet && onConfirmImportedTicket != null) {
             SmartTicketImportSheet(
                 activeJourney = journey,
+                onLookupDestination = onLookupTicketDestination,
                 onDismiss = { showTicketSheet = false },
                 onConfirmTicket = { destName, lat, lon, buffer, mode, pnr, schedMs, origin ->
                     showTicketSheet = false
@@ -659,6 +695,52 @@ private fun TicketDetailsCard(journey: JourneyEntity) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun VerifiedRouteProvenanceCard(
+    persistedRouteMeta: com.example.data.model.PersistedRouteEntity,
+    pointCount: Int
+) {
+    val theme = NocturneTheme.colors
+    val retrievedStr = SimpleDateFormat("dd MMM HH:mm", Locale.getDefault())
+        .format(Date(persistedRouteMeta.retrievedAtMs))
+    val statusLabel = when (persistedRouteMeta.verificationStatus) {
+        com.example.data.db.RouteGeometryCodec.STATUS_VERIFIED_RAIL_TRACK -> "VERIFIED RAIL GEOMETRY"
+        com.example.data.db.RouteGeometryCodec.STATUS_VERIFIED_ROAD_ESTIMATE -> "ESTIMATED ROAD GEOMETRY"
+        else -> persistedRouteMeta.verificationStatus
+    }
+    HardShadowBox(backgroundColor = theme.surface) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = statusLabel,
+                    color = theme.okText,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
+                )
+                Text(
+                    text = "$pointCount PTS • $retrievedStr",
+                    color = theme.muted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "${persistedRouteMeta.providerName} (${persistedRouteMeta.routeType}) • ${persistedRouteMeta.providerProvenance}",
+                color = theme.ink,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
         }
     }
 }

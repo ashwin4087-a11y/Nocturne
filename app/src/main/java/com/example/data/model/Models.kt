@@ -1,13 +1,20 @@
 package com.example.data.model
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 enum class JourneyStatus {
     IDLE,
     ACTIVE,
     COMPLETED,
-    CANCELLED
+    CANCELLED;
+
+    fun canTransitionTo(target: JourneyStatus): Boolean = when (this) {
+        IDLE -> target == ACTIVE || target == CANCELLED
+        ACTIVE -> target == COMPLETED || target == CANCELLED
+        COMPLETED, CANCELLED -> false
+    }
 }
 
 enum class ConfidenceLevel {
@@ -121,6 +128,47 @@ data class ObservationEntity(
     val speedKmh: Double,
     val accuracyMeters: Float,
     val distanceToDestKm: Double
+)
+
+@Entity(
+    tableName = "cached_places",
+    indices = [Index(value = ["normalizedQuery"])]
+)
+data class CachedPlaceEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0,
+    val normalizedQuery: String,
+    val placeId: String,
+    val name: String,
+    val locality: String,
+    val lat: Double,
+    val lon: Double,
+    val category: String,
+    val provider: String = "NOMINATIM",
+    val cachedAtMs: Long
+)
+
+@Entity(
+    tableName = "persisted_routes",
+    indices = [
+        Index(value = ["routeKey"]),
+        Index(value = ["journeyId"])
+    ]
+)
+data class PersistedRouteEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0,
+    val journeyId: Long? = null,
+    val routeKey: String,
+    val routeType: String,
+    val providerName: String,
+    val providerProvenance: String,
+    val verificationStatus: String,
+    val summary: String,
+    val distanceKm: Double,
+    val durationMinutes: Int,
+    val geometryJson: String,
+    val retrievedAtMs: Long
 )
 
 data class EtaResult(

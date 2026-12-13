@@ -13,6 +13,7 @@ object EtaEngine {
     private const val MAX_PLAUSIBLE_SPEED_KMH = 140.0
     private const val STOPPED_SPEED_THRESHOLD_KMH = 3.5
     private const val STALE_GPS_THRESHOLD_MS = 5 * 60 * 1000L // 5 minutes
+    const val MAX_ARRIVAL_ACCURACY_METERS = 100f
 
     /**
      * Calculates uncertainty-aware and stop-aware ETA.
@@ -30,9 +31,18 @@ object EtaEngine {
         recentObservations: List<ObservationEntity>,
         lastFixTimestamp: Long,
         isRouteAware: Boolean = true,
-        currentTimeMs: Long = System.currentTimeMillis()
+        currentTimeMs: Long = System.currentTimeMillis(),
+        hasVerifiedRouteGeometry: Boolean = isRouteAware,
+        geometryLimitationReason: String? = null,
+        crossTrackOffCorridorKm: Double = 0.0,
+        latestAccuracyMeters: Float? = recentObservations.firstOrNull()?.accuracyMeters
     ): EtaResult {
-        if (remainingRouteKm <= 0.25 || straightLineKm <= 0.20) {
+        val geometryUsable = isRouteAware && hasVerifiedRouteGeometry
+        val isOffCorridor = geometryUsable && crossTrackOffCorridorKm > RouteIntelligence.OFF_CORRIDOR_ETA_FALLBACK_KM
+        val isLatestFixAccurateForArrival = latestAccuracyMeters == null ||
+            (GeoMath.isValidAccuracy(latestAccuracyMeters) && latestAccuracyMeters <= MAX_ARRIVAL_ACCURACY_METERS)
+
+        if ((remainingRouteKm <= 0.25 || straightLineKm <= 0.20) && isLatestFixAccurateForArrival) {
             return EtaResult(
                 pointMinutes = 0,
                 lowerMinutes = 0,
@@ -43,7 +53,7 @@ object EtaEngine {
                 effectiveSpeedKmh = 0.0,
                 isStationary = true,
                 stationaryDurationMs = 0L,
-                isRouteAware = isRouteAware,
+                isRouteAware = geometryUsable,
                 explanation = "Destination reached or within arrival perimeter."
             )
         }
@@ -125,12 +135,18 @@ object EtaEngine {
         } else {
             baseTravelMinutes = movingTravelMinutes
 
-            val uncertaintyPct = when {
+            val baseUncertaintyPct = when {
                 isGpsStale -> 0.45
                 validObs.size < 3 -> 0.30
                 speedVariance > 25.0 -> 0.25
                 speedVariance > 15.0 -> 0.18
                 else -> 0.10
+            }
+            val uncertaintyPct = when {
+                isOffCorridor -> max(baseUncertaintyPct, 0.30)
+                !geometryUsable -> max(baseUncertaintyPct, 0.25)
+                movingObs.isEmpty() -> max(baseUncertaintyPct, 0.30)
+                else -> baseUncertaintyPct
             }
 
             val spreadMinutes = max(3, (baseTravelMinutes * uncertaintyPct).toInt())
@@ -138,10 +154,16 @@ object EtaEngine {
             upperMinutes = baseTravelMinutes + spreadMinutes + (if (isGpsStale) (fixAgeMs / 60000).toInt() else 0)
         }
 
+        val arrivalBlockedByAccuracy = (remainingRouteKm <= 0.25 || straightLineKm <= 0.20) && !isLatestFixAccurateForArrival
+
         // --- 4. CONFIDENCE CLASSIFICATION ---
         val confidence = when {
             isGpsStale -> ConfidenceLevel.UNRELIABLE
+            arrivalBlockedByAccuracy -> ConfidenceLevel.LOW
             isStationary && stoppedMinutes > 15 -> ConfidenceLevel.LOW
+            !geometryUsable -> ConfidenceLevel.LOW
+            isOffCorridor -> ConfidenceLevel.LOW
+            movingObs.isEmpty() -> ConfidenceLevel.LOW
             isStationary -> ConfidenceLevel.MEDIUM
             validObs.isEmpty() -> ConfidenceLevel.LOW
             validObs.first().accuracyMeters > 75f -> ConfidenceLevel.LOW
@@ -152,14 +174,20 @@ object EtaEngine {
 
         val explanation = when {
             isGpsStale -> "GPS fix is stale (${(fixAgeMs / 60000).toInt()} min without fix); prediction interval widened."
+            arrivalBlockedByAccuracy -> "Position near destination with low GPS accuracy (±${latestAccuracyMeters?.toInt() ?: 0}m); awaiting accurate fix before triggering arrival."
+            isOffCorridor -> "Vehicle is ${((crossTrackOffCorridorKm * 10).toInt() / 10.0)} km off verified route corridor; ETA interval widened defensively."
+            !geometryUsable -> geometryLimitationReason
+                ?: "Verified route geometry unavailable; geometry-dependent ETA disabled. Using corridor baseline estimate."
             isStationary -> "Vehicle stationary for $stoppedMinutes min; ETA accounts for stop and ${movingCruisingSpeed.toInt()} km/h cruise speed."
-            confidence == ConfidenceLevel.HIGH -> "High-confidence forecast based on steady velocity of ${movingCruisingSpeed.toInt()} km/h along route."
-            confidence == ConfidenceLevel.MEDIUM -> "Estimate derived from ${movingCruisingSpeed.toInt()} km/h cruising velocity with standard transit variance."
+            movingObs.isEmpty() -> "Awaiting moving GPS speed telemetry; ETA interval widened conservatively."
+            confidence == ConfidenceLevel.HIGH -> "High-confidence forecast based on steady velocity of ${movingCruisingSpeed.toInt()} km/h along verified route."
+            confidence == ConfidenceLevel.MEDIUM -> "Estimate derived from ${movingCruisingSpeed.toInt()} km/h cruising velocity along verified route."
             else -> "Wide interval due to sparse recent GPS fixes or variable speeds."
         }
 
+        val safePointMinutes = if (arrivalBlockedByAccuracy) max(2, baseTravelMinutes) else max(1, baseTravelMinutes)
         return EtaResult(
-            pointMinutes = max(1, baseTravelMinutes),
+            pointMinutes = safePointMinutes,
             lowerMinutes = lowerMinutes,
             upperMinutes = max(lowerMinutes + 1, upperMinutes),
             confidence = confidence,
@@ -168,7 +196,7 @@ object EtaEngine {
             effectiveSpeedKmh = movingCruisingSpeed,
             isStationary = isStationary,
             stationaryDurationMs = stationaryDurationMs,
-            isRouteAware = isRouteAware,
+            isRouteAware = geometryUsable,
             explanation = explanation
         )
     }

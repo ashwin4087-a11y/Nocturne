@@ -1,25 +1,28 @@
 package com.example.data.repository
 
 import android.util.Log
-import com.example.BuildConfig
-import com.example.data.api.ComputeRoutesRequest
-import com.example.data.api.GoogleRoutesApiClient
-import com.example.data.api.GoogleRoutesApiService
-import com.example.data.api.LatLngLiteral
-import com.example.data.api.RouteLocation
-import com.example.data.api.RouteWaypoint
+import com.example.data.db.CachedPlaceDao
+import com.example.data.db.PersistedRouteDao
+import com.example.data.db.RouteGeometryCodec
+import com.example.data.model.CachedPlaceEntity
 import com.example.data.model.DestinationSearchState
 import com.example.data.model.DestinationSuggestion
 import com.example.data.model.DistanceSource
+import com.example.data.model.RouteDeviationEvaluation
+import com.example.data.model.RouteDeviationState
 import com.example.data.model.RouteOption
 import com.example.data.model.RouteSearchState
 import com.example.data.model.TransitMode
 import com.example.engine.GeoMath
+import com.example.routing.GeocodingProvider
+import com.example.routing.RailDataProvider
+import com.example.routing.RoadRoutingProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 object ActiveRouteHolder {
@@ -36,34 +39,33 @@ object ActiveRouteHolder {
     var consecutiveDeviations: Int = 0
 
     @Volatile
-    var previousDeviationState: com.example.data.model.RouteDeviationState = com.example.data.model.RouteDeviationState.NORMAL
+    var previousDeviationState: RouteDeviationState = RouteDeviationState.NORMAL
 
     @Volatile
-    var lastDeviationEvaluation: com.example.data.model.RouteDeviationEvaluation? = null
+    var lastDeviationEvaluation: RouteDeviationEvaluation? = null
 
     fun clear() {
         activePolylinePoints = emptyList()
         activeRouteOption = null
         currentTransportMode = "BUS"
         consecutiveDeviations = 0
-        previousDeviationState = com.example.data.model.RouteDeviationState.NORMAL
+        previousDeviationState = RouteDeviationState.NORMAL
         lastDeviationEvaluation = null
     }
 }
 
 class RoutingRepository(
-    private val routesApiService: GoogleRoutesApiService = GoogleRoutesApiClient.service,
-    private val apiKeyProvider: () -> String = {
-        try {
-            BuildConfig.GOOGLE_MAPS_API_KEY
-        } catch (e: Throwable) {
-            ""
-        }
-    }
+    private val geocodingProvider: GeocodingProvider? = null,
+    private val roadRoutingProvider: RoadRoutingProvider? = null,
+    private val railDataProvider: RailDataProvider? = null,
+    private val cachedPlaceDao: CachedPlaceDao? = null,
+    private val persistedRouteDao: PersistedRouteDao? = null,
+    private val timeProviderMs: () -> Long = { System.currentTimeMillis() }
 ) {
     companion object {
         private const val TAG = "NocturneRouting"
         private const val CACHE_EXPIRATION_MS = 6 * 60 * 60 * 1000L // 6 hours
+        private const val PLACE_CACHE_TTL_MS = 7L * 24 * 60 * 60 * 1000L // 7 days
 
         // Built-in curated transit hub catalog for dependable offline discovery
         val PRESET_TRANSIT_STATIONS = listOf(
@@ -92,10 +94,17 @@ class RoutingRepository(
     private val routeCache = ConcurrentHashMap<String, CachedRoute>()
 
     /**
-     * Searches destination suggestions with debouncing and input validation.
-     * Guaranteed offline fallback matches against curated intercity hubs.
+     * Searches place suggestions.
+     *
+     * When [allowRemote] is false (typing), queries ONLY coordinate parsing, Room cached places,
+     * and curated offline presets — avoiding keystroke-by-keystroke network autocomplete.
+     * When [allowRemote] is true (explicit search submission), checks Room cache first and
+     * queries [geocodingProvider] (e.g., throttled Nominatim) on cache miss/expiry.
      */
-    fun searchDestinations(query: String): Flow<DestinationSearchState> = flow {
+    fun searchDestinations(
+        query: String,
+        allowRemote: Boolean = false
+    ): Flow<DestinationSearchState> = flow {
         val sanitized = query.trim()
         if (sanitized.isEmpty()) {
             emit(DestinationSearchState.Idle)
@@ -104,43 +113,193 @@ class RoutingRepository(
 
         emit(DestinationSearchState.Searching)
 
-        // Local catalog fuzzy search
-        val lower = sanitized.lowercase()
-        val matches = PRESET_TRANSIT_STATIONS.filter {
-            it.name.lowercase().contains(lower) ||
-                    it.locality.lowercase().contains(lower) ||
-                    it.category.lowercase().contains(lower)
+        // 1. Direct coordinate format (e.g. "8.7290, 77.7126")
+        parseCoordinateSuggestion(sanitized)?.let { coordSuggestion ->
+            emit(DestinationSearchState.Success(listOf(coordSuggestion)))
+            return@flow
         }
 
-        if (matches.isNotEmpty()) {
-            emit(DestinationSearchState.Success(matches))
-        } else {
-            // Check if coordinates format was typed (e.g. "8.7290, 77.7126")
-            val parts = sanitized.split(",", " ")
-            if (parts.size >= 2) {
-                val lat = parts[0].trim().toDoubleOrNull()
-                val lon = parts[1].trim().toDoubleOrNull()
-                if (lat != null && lon != null && GeoMath.isValidCoordinate(lat, lon)) {
-                    val custom = DestinationSuggestion(
-                        id = "custom_coord",
-                        name = "Custom Target Coordinates",
-                        locality = String.format("%.4f, %.4f", lat, lon),
-                        lat = lat,
-                        lon = lon,
-                        category = "GPS Coordinate Target",
-                        isLocalPreset = true
+        val normalizedQuery = normalizeQuery(sanitized)
+        val now = timeProviderMs()
+
+        // 2. Local curated catalog fuzzy match
+        val localMatches = matchLocalPresets(normalizedQuery)
+
+        // 3. Room cached places (exact query match + fuzzy name/locality match)
+        val exactCached = try {
+            cachedPlaceDao?.getExactQueryMatches(normalizedQuery).orEmpty()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        val fuzzyCached = try {
+            cachedPlaceDao?.searchCachedPlaces(normalizedQuery).orEmpty()
+        } catch (e: Exception) {
+            emptyList()
+        }
+
+        val hasFreshExactCache = exactCached.isNotEmpty() &&
+            exactCached.all { (now - it.cachedAtMs) < PLACE_CACHE_TTL_MS }
+
+        val cachedSuggestions = (exactCached + fuzzyCached).map { it.toSuggestion() }
+
+        if (!allowRemote) {
+            val localCombined = dedupeSuggestions(cachedSuggestions + localMatches)
+            if (localCombined.isNotEmpty()) {
+                emit(
+                    DestinationSearchState.Success(
+                        suggestions = localCombined,
+                        isFromCache = cachedSuggestions.isNotEmpty()
                     )
-                    emit(DestinationSearchState.Success(listOf(custom)))
-                    return@flow
+                )
+            } else {
+                emit(DestinationSearchState.NoResults(sanitized))
+            }
+            return@flow
+        }
+
+        // 4. Remote search path: return fresh exact Room cache without hitting Nominatim
+        if (hasFreshExactCache) {
+            val combined = dedupeSuggestions(exactCached.map { it.toSuggestion() } + localMatches)
+            emit(
+                DestinationSearchState.Success(
+                    suggestions = combined,
+                    isFromCache = true,
+                    notice = "Loaded from local Room search cache."
+                )
+            )
+            return@flow
+        }
+
+        if (geocodingProvider == null) {
+            val combined = dedupeSuggestions(cachedSuggestions + localMatches)
+            if (combined.isNotEmpty()) {
+                emit(DestinationSearchState.Success(combined, isFromCache = cachedSuggestions.isNotEmpty()))
+            } else {
+                emit(DestinationSearchState.NoResults(sanitized))
+            }
+            return@flow
+        }
+
+        // 5. Query external GeocodingProvider (throttled Nominatim)
+        val remoteResult = geocodingProvider.search(sanitized)
+        if (remoteResult.isSuccess) {
+            val remoteList = remoteResult.getOrNull().orEmpty()
+            if (remoteList.isNotEmpty() && cachedPlaceDao != null) {
+                try {
+                    val entities = remoteList.map {
+                        CachedPlaceEntity(
+                            normalizedQuery = normalizedQuery,
+                            placeId = it.id,
+                            name = it.name,
+                            locality = it.locality,
+                            lat = it.lat,
+                            lon = it.lon,
+                            category = it.category,
+                            provider = "NOMINATIM",
+                            cachedAtMs = now
+                        )
+                    }
+                    cachedPlaceDao.replaceQueryCache(normalizedQuery, entities)
+                } catch (e: Exception) {
+                    logWarn("Failed to persist search results into Room cache")
                 }
             }
-            emit(DestinationSearchState.NoResults(sanitized))
+
+            val combined = dedupeSuggestions(remoteList + cachedSuggestions + localMatches)
+            if (combined.isNotEmpty()) {
+                emit(DestinationSearchState.Success(suggestions = combined, isFromCache = false))
+            } else {
+                emit(DestinationSearchState.NoResults(sanitized))
+            }
+        } else {
+            val errorMsg = remoteResult.exceptionOrNull()?.message
+                ?: "Place search unavailable. Check connectivity or enter manual coordinates."
+            val fallbackCombined = dedupeSuggestions(cachedSuggestions + localMatches)
+            if (fallbackCombined.isNotEmpty()) {
+                emit(
+                    DestinationSearchState.Success(
+                        suggestions = fallbackCombined,
+                        isFromCache = cachedSuggestions.isNotEmpty(),
+                        notice = "$errorMsg Showing offline/cached matches."
+                    )
+                )
+            } else {
+                emit(DestinationSearchState.Error(errorMsg))
+            }
         }
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(Dispatchers.IO)
 
     /**
-     * Computes route options between origin and destination coordinates.
-     * Uses Google Routes API when available, falling back cleanly to corridor circuity modeling.
+     * Resolves a single best place match for a station or city name (used by ticket import).
+     * Checks local presets and Room cache before querying Nominatim.
+     */
+    suspend fun resolvePlace(query: String): Result<DestinationSuggestion?> = withContext(Dispatchers.IO) {
+        val sanitized = query.trim()
+        if (sanitized.isEmpty()) return@withContext Result.success(null)
+
+        parseCoordinateSuggestion(sanitized)?.let { return@withContext Result.success(it) }
+
+        val normalized = normalizeQuery(sanitized)
+        val presetMatch = matchLocalPresets(normalized).firstOrNull()
+        if (presetMatch != null) return@withContext Result.success(presetMatch)
+
+        val now = timeProviderMs()
+        val exactCached = try {
+            cachedPlaceDao?.getExactQueryMatches(normalized).orEmpty()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        if (exactCached.isNotEmpty() && exactCached.all { (now - it.cachedAtMs) < PLACE_CACHE_TTL_MS }) {
+            return@withContext Result.success(exactCached.first().toSuggestion())
+        }
+
+        val provider = geocodingProvider ?: return@withContext Result.success(exactCached.firstOrNull()?.toSuggestion())
+        val remoteResult = provider.search(sanitized, limit = 5)
+        if (remoteResult.isSuccess) {
+            val remoteList = remoteResult.getOrNull().orEmpty()
+            if (remoteList.isNotEmpty() && cachedPlaceDao != null) {
+                try {
+                    cachedPlaceDao.replaceQueryCache(
+                        normalized,
+                        remoteList.map {
+                            CachedPlaceEntity(
+                                normalizedQuery = normalized,
+                                placeId = it.id,
+                                name = it.name,
+                                locality = it.locality,
+                                lat = it.lat,
+                                lon = it.lon,
+                                category = it.category,
+                                provider = "NOMINATIM",
+                                cachedAtMs = now
+                            )
+                        }
+                    )
+                } catch (ignored: Exception) {}
+            }
+            Result.success(remoteList.firstOrNull())
+        } else {
+            val staleCached = exactCached.firstOrNull()?.toSuggestion()
+            if (staleCached != null) {
+                Result.success(staleCached)
+            } else {
+                Result.failure(remoteResult.exceptionOrNull() ?: IllegalStateException("Geocoding lookup failed"))
+            }
+        }
+    }
+
+    suspend fun getRecentCachedPlaces(limit: Int = 6): List<DestinationSuggestion> = withContext(Dispatchers.IO) {
+        try {
+            dedupeSuggestions(cachedPlaceDao?.getRecentCachedPlaces(limit).orEmpty().map { it.toSuggestion() })
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Computes route options between explicit origin and destination coordinates.
+     * Uses replaceable zero-paid-API providers when available and never fabricates polylines
+     * for unmapped corridors or railway routes.
      */
     fun getRouteOptions(
         originLat: Double,
@@ -157,9 +316,8 @@ class RoutingRepository(
         emit(RouteSearchState.Loading)
 
         val cacheKey = String.format("%.4f,%.4f->%.4f,%.4f", originLat, originLon, destLat, destLon)
-        val now = System.currentTimeMillis()
+        val now = timeProviderMs()
 
-        // 1. Check local route cache
         routeCache[cacheKey]?.let { cached ->
             if (now - cached.timestamp < CACHE_EXPIRATION_MS) {
                 emit(RouteSearchState.Success(cached.routes.map { it.copy(isCached = true) }))
@@ -167,87 +325,214 @@ class RoutingRepository(
             }
         }
 
-        // 2. Calculate baseline distance
         val straightLineKm = GeoMath.calculateDistanceKm(originLat, originLon, destLat, destLon)
-        val fallbackMilestones = GeoMath.generateCorridorMilestones(originLat, originLon, destLat, destLon)
+        val roadRouteKey = String.format(Locale.US, "HIGHWAY_BUS:%.4f,%.4f->%.4f,%.4f", originLat, originLon, destLat, destLon)
+        val railRouteKey = String.format(Locale.US, "RAIL_CORRIDOR:%.4f,%.4f->%.4f,%.4f", originLat, originLon, destLat, destLon)
 
-        var mappedRoadDistanceKm: Double? = null
-        var mappedDurationMinutes: Int? = null
-        var mappedEncodedPolyline: String? = null
-        var mappedPolylinePoints: List<Pair<Double, Double>> = emptyList()
+        // 1. Road routing: check persistent Room cache first, then RoadRoutingProvider (OSRM)
+        var roadErrorReason: String? = null
+        var roadFromDbCache = false
+        var roadRetrievedAtMs: Long? = null
+        var roadProviderName: String? = null
+        var roadVerificationStatus = "UNVERIFIED"
 
-        // 3. Attempt Google Routes API if key is available
-        val apiKey = apiKeyProvider()
-        val hasValidKey = apiKey.isNotBlank() && (apiKey != "MY_GOOGLE_MAPS_API_KEY" || apiKey == "test_api_key")
+        val dbCachedRoad = try {
+            persistedRouteDao?.getCachedRouteByKey(roadRouteKey)?.takeIf {
+                (now - it.retrievedAtMs) < CACHE_EXPIRATION_MS &&
+                    it.verificationStatus == RouteGeometryCodec.STATUS_VERIFIED_ROAD_ESTIMATE
+            }
+        } catch (e: Exception) {
+            null
+        }
 
-        if (hasValidKey) {
-            try {
-                val request = ComputeRoutesRequest(
-                    origin = RouteWaypoint(RouteLocation(LatLngLiteral(originLat, originLon))),
-                    destination = RouteWaypoint(RouteLocation(LatLngLiteral(destLat, destLon))),
-                    travelMode = "DRIVE",
-                    routingPreference = "TRAFFIC_AWARE"
+        val mappedRoad = if (dbCachedRoad != null) {
+            val pts = RouteGeometryCodec.deserialize(dbCachedRoad.geometryJson)
+            if (pts.size >= 2) {
+                roadFromDbCache = true
+                roadRetrievedAtMs = dbCachedRoad.retrievedAtMs
+                roadProviderName = dbCachedRoad.providerName
+                roadVerificationStatus = dbCachedRoad.verificationStatus
+                com.example.routing.VerifiedRoadRoute(
+                    distanceKm = dbCachedRoad.distanceKm,
+                    durationMinutes = dbCachedRoad.durationMinutes,
+                    polylinePoints = pts,
+                    summary = dbCachedRoad.summary,
+                    providerAttribution = dbCachedRoad.providerProvenance
                 )
-                val response = routesApiService.computeRoutes(apiKey = apiKey, request = request)
-                val firstRoute = response.routes?.firstOrNull()
-                if (firstRoute != null) {
-                    val distMeters = firstRoute.distanceMeters ?: 0L
-                    if (distMeters > 0) {
-                        mappedRoadDistanceKm = distMeters / 1000.0
-                        mappedDurationMinutes = parseDurationSeconds(firstRoute.duration) / 60
-                        mappedEncodedPolyline = firstRoute.polyline?.encodedPolyline
-                        if (!mappedEncodedPolyline.isNullOrEmpty()) {
-                            mappedPolylinePoints = GeoMath.decodePolyline(mappedEncodedPolyline)
-                        }
+            } else null
+        } else if (roadRoutingProvider != null) {
+            try {
+                val res = roadRoutingProvider.getRoadRoute(originLat, originLon, destLat, destLon)
+                if (res.isFailure) {
+                    roadErrorReason = res.exceptionOrNull()?.message
+                }
+                res.getOrNull()?.also { road ->
+                    val retrieved = timeProviderMs()
+                    roadRetrievedAtMs = retrieved
+                    roadProviderName = "OSRM"
+                    roadVerificationStatus = RouteGeometryCodec.STATUS_VERIFIED_ROAD_ESTIMATE
+                    RouteGeometryCodec.buildVerifiedEntityOrNull(
+                        journeyId = null,
+                        routeKey = roadRouteKey,
+                        routeType = TransitMode.HIGHWAY_BUS.name,
+                        providerName = "OSRM",
+                        providerProvenance = road.providerAttribution,
+                        verificationStatus = RouteGeometryCodec.STATUS_VERIFIED_ROAD_ESTIMATE,
+                        summary = road.summary,
+                        distanceKm = road.distanceKm,
+                        durationMinutes = road.durationMinutes,
+                        points = road.polylinePoints,
+                        retrievedAtMs = retrieved
+                    )?.let { entity ->
+                        try {
+                            persistedRouteDao?.replaceCachedRoute(entity)
+                        } catch (ignored: Exception) {}
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Routes API network lookup bypassed: falling back to corridor modeling")
+                logWarn("Road routing provider unavailable; falling back to corridor circuity model")
+                roadErrorReason = e.message
+                null
             }
+        } else {
+            null
         }
 
-        // 4. Construct typed Transit Route options
+        // 2. Rail routing: check persistent Room cache first, then RailDataProvider (never falls back to road geometry)
+        var railErrorReason: String? = null
+        var railFromDbCache = false
+        var railRetrievedAtMs: Long? = null
+        var railProviderName: String? = null
+        var railVerificationStatus = "UNVERIFIED"
+
+        val dbCachedRail = try {
+            persistedRouteDao?.getCachedRouteByKey(railRouteKey)?.takeIf {
+                (now - it.retrievedAtMs) < CACHE_EXPIRATION_MS &&
+                    it.verificationStatus == RouteGeometryCodec.STATUS_VERIFIED_RAIL_TRACK
+            }
+        } catch (e: Exception) {
+            null
+        }
+
+        val mappedRail = if (dbCachedRail != null) {
+            val pts = RouteGeometryCodec.deserialize(dbCachedRail.geometryJson)
+            if (pts.size >= 2) {
+                railFromDbCache = true
+                railRetrievedAtMs = dbCachedRail.retrievedAtMs
+                railProviderName = dbCachedRail.providerName
+                railVerificationStatus = dbCachedRail.verificationStatus
+                com.example.routing.VerifiedRailCorridor(
+                    distanceKm = dbCachedRail.distanceKm,
+                    durationMinutes = dbCachedRail.durationMinutes,
+                    polylinePoints = pts,
+                    summary = dbCachedRail.summary,
+                    providerAttribution = dbCachedRail.providerProvenance
+                )
+            } else null
+        } else if (railDataProvider != null) {
+            try {
+                val res = railDataProvider.getRailCorridor(originLat, originLon, destLat, destLon)
+                if (res.isFailure) {
+                    railErrorReason = res.exceptionOrNull()?.message
+                }
+                res.getOrNull()?.also { rail ->
+                    val retrieved = timeProviderMs()
+                    val computedDuration = rail.durationMinutes ?: ((rail.distanceKm / 65.0) * 60.0).toInt().coerceAtLeast(1)
+                    railRetrievedAtMs = retrieved
+                    railProviderName = "OSM_OVERPASS"
+                    railVerificationStatus = RouteGeometryCodec.STATUS_VERIFIED_RAIL_TRACK
+                    RouteGeometryCodec.buildVerifiedEntityOrNull(
+                        journeyId = null,
+                        routeKey = railRouteKey,
+                        routeType = TransitMode.RAIL_CORRIDOR.name,
+                        providerName = "OSM_OVERPASS",
+                        providerProvenance = rail.providerAttribution,
+                        verificationStatus = RouteGeometryCodec.STATUS_VERIFIED_RAIL_TRACK,
+                        summary = rail.summary,
+                        distanceKm = rail.distanceKm,
+                        durationMinutes = computedDuration,
+                        points = rail.polylinePoints,
+                        retrievedAtMs = retrieved
+                    )?.let { entity ->
+                        try {
+                            persistedRouteDao?.replaceCachedRoute(entity)
+                        } catch (ignored: Exception) {}
+                    }
+                }
+            } catch (e: Exception) {
+                logWarn("Rail geometry provider unavailable; falling back to rail circuity model")
+                railErrorReason = e.message
+                null
+            }
+        } else {
+            null
+        }
+
         val routes = mutableListOf<RouteOption>()
 
         // Option A: Highway Bus / Road Corridor
-        val busDistance = mappedRoadDistanceKm ?: (straightLineKm * 1.25)
-        val busDuration = mappedDurationMinutes ?: ((busDistance / 55.0) * 60).toInt().coerceAtLeast(1)
-        val busPolyline = if (mappedPolylinePoints.isNotEmpty()) mappedPolylinePoints else fallbackMilestones
+        val hasRoadGeometry = mappedRoad != null && mappedRoad.polylinePoints.size >= 2 && mappedRoad.distanceKm > 0.0
+        val busDistance = if (hasRoadGeometry) mappedRoad!!.distanceKm else (straightLineKm * GeoMath.DEFAULT_ROAD_CIRCUITY_FACTOR)
+        val busDuration = if (hasRoadGeometry && mappedRoad!!.durationMinutes > 0) {
+            mappedRoad.durationMinutes
+        } else {
+            ((busDistance / 55.0) * 60.0).toInt().coerceAtLeast(1)
+        }
         routes.add(
             RouteOption(
                 id = "route_bus",
                 mode = TransitMode.HIGHWAY_BUS,
-                summary = if (mappedRoadDistanceKm != null) "Express Highway Network" else "Intercity Bus Corridor (1.25x circuity)",
+                summary = if (hasRoadGeometry) mappedRoad!!.summary else "Intercity Bus Corridor (1.25x circuity estimate)",
                 distanceKm = busDistance,
                 durationMinutes = busDuration,
-                distanceSource = if (mappedRoadDistanceKm != null) DistanceSource.MAPPED_ROUTE else DistanceSource.ESTIMATED_ROUTE,
-                isApproximate = mappedRoadDistanceKm == null,
-                isCached = false,
-                encodedPolyline = mappedEncodedPolyline,
-                polylinePoints = busPolyline,
-                corridorMilestones = generateMilestoneLabels(originLat, originLon, destLat, destLon, destName),
-                warningNotice = "Reference road route. Long-distance buses follow arterial highway geometry."
+                distanceSource = if (hasRoadGeometry) DistanceSource.MAPPED_ROUTE else DistanceSource.ESTIMATED_ROUTE,
+                isApproximate = true,
+                isCached = roadFromDbCache,
+                encodedPolyline = null,
+                polylinePoints = if (hasRoadGeometry) mappedRoad!!.polylinePoints else emptyList(),
+                corridorMilestones = generateMilestoneLabels(destName),
+                warningNotice = if (hasRoadGeometry) {
+                    "Estimated road route (${mappedRoad!!.providerAttribution}). Actual bus stops and detours may vary."
+                } else if (!roadErrorReason.isNullOrBlank()) {
+                    "$roadErrorReason Using 1.25x circuity estimate; deviation detection disabled."
+                } else {
+                    "Estimated 1.25x road circuity. No mapped polyline available; cross-track deviation detection disabled."
+                },
+                providerName = if (hasRoadGeometry) roadProviderName else null,
+                providerProvenance = if (hasRoadGeometry) mappedRoad!!.providerAttribution else null,
+                verificationStatus = if (hasRoadGeometry) roadVerificationStatus else "UNVERIFIED",
+                retrievedAtMs = if (hasRoadGeometry) roadRetrievedAtMs else null
             )
         )
 
-        // Option B: Express Rail Corridor
-        // Rail travels on physical track alignment (~1.15x circuity), independent of car congestion
-        val railDistance = straightLineKm * 1.15
-        val railDuration = ((railDistance / 65.0) * 60).toInt().coerceAtLeast(1)
+        // Option B: Express Rail Corridor (strictly separate from road routing)
+        val hasRailGeometry = mappedRail != null && mappedRail.polylinePoints.size >= 2 && mappedRail.distanceKm > 0.0
+        val railDistance = if (hasRailGeometry) mappedRail!!.distanceKm else (straightLineKm * GeoMath.DEFAULT_RAIL_CIRCUITY_FACTOR)
+        val railDuration = mappedRail?.durationMinutes ?: ((railDistance / 65.0) * 60.0).toInt().coerceAtLeast(1)
         routes.add(
             RouteOption(
                 id = "route_rail",
                 mode = TransitMode.RAIL_CORRIDOR,
-                summary = "Dedicated Mainline Rail Corridor (1.15x)",
+                summary = if (hasRailGeometry) mappedRail!!.summary else "Mainline Rail Corridor (1.15x circuity estimate)",
                 distanceKm = railDistance,
                 durationMinutes = railDuration,
-                distanceSource = DistanceSource.ESTIMATED_ROUTE,
-                isApproximate = true,
-                isCached = false,
+                distanceSource = if (hasRailGeometry) DistanceSource.MAPPED_ROUTE else DistanceSource.ESTIMATED_ROUTE,
+                isApproximate = !hasRailGeometry,
+                isCached = railFromDbCache,
                 encodedPolyline = null,
-                polylinePoints = fallbackMilestones,
-                corridorMilestones = generateMilestoneLabels(originLat, originLon, destLat, destLon, destName),
-                warningNotice = "Train tracking operates on railway track alignment; road traffic does not apply."
+                polylinePoints = if (hasRailGeometry) mappedRail!!.polylinePoints else emptyList(),
+                corridorMilestones = generateMilestoneLabels(destName),
+                warningNotice = if (hasRailGeometry) {
+                    "Verified railway track corridor (${mappedRail!!.providerAttribution}). Road traffic does not apply."
+                } else if (!railErrorReason.isNullOrBlank()) {
+                    "$railErrorReason Using 1.15x rail circuity for ETA; deviation monitoring disabled (UNAVAILABLE_GEOMETRY)."
+                } else {
+                    "Verified railway track geometry unavailable (UNAVAILABLE_GEOMETRY). Using 1.15x rail circuity for ETA; deviation monitoring disabled."
+                },
+                providerName = if (hasRailGeometry) railProviderName else null,
+                providerProvenance = if (hasRailGeometry) mappedRail!!.providerAttribution else null,
+                verificationStatus = if (hasRailGeometry) railVerificationStatus else "UNVERIFIED",
+                retrievedAtMs = if (hasRailGeometry) railRetrievedAtMs else null
             )
         )
 
@@ -258,32 +543,81 @@ class RoutingRepository(
                 mode = TransitMode.DIRECT_TERRAIN,
                 summary = "Direct Great-Circle Baseline",
                 distanceKm = straightLineKm,
-                durationMinutes = ((straightLineKm / 60.0) * 60).toInt().coerceAtLeast(1),
+                durationMinutes = ((straightLineKm / 60.0) * 60.0).toInt().coerceAtLeast(1),
                 distanceSource = DistanceSource.STRAIGHT_LINE_FALLBACK,
                 isApproximate = true,
                 isCached = false,
                 encodedPolyline = null,
-                polylinePoints = listOf(Pair(originLat, originLon), Pair(destLat, destLon)),
+                polylinePoints = emptyList(),
                 corridorMilestones = listOf("Departure Point", destName),
-                warningNotice = "Straight-line flight baseline; does not account for terrain curvature."
+                warningNotice = "Straight-line baseline only; does not represent actual road or rail geometry.",
+                verificationStatus = "UNVERIFIED"
             )
         )
 
-        // Cache routes
-        routeCache[cacheKey] = CachedRoute(timestamp = now, routes = routes)
+        // Only cache when at least one mapped geometry was resolved, so transient offline failures can recover on retry
+        if (hasRoadGeometry || hasRailGeometry) {
+            routeCache[cacheKey] = CachedRoute(timestamp = now, routes = routes)
+        }
         emit(RouteSearchState.Success(routes = routes, selectedIndex = 0))
     }.flowOn(Dispatchers.IO)
 
-    private fun parseDurationSeconds(durationStr: String?): Int {
-        if (durationStr.isNullOrEmpty()) return 0
-        return durationStr.removeSuffix("s").toIntOrNull() ?: 0
+    private fun parseCoordinateSuggestion(sanitized: String): DestinationSuggestion? {
+        val parts = sanitized.split(",", " ").filter { it.isNotBlank() }
+        if (parts.size != 2) return null
+        val lat = parts[0].trim().toDoubleOrNull() ?: return null
+        val lon = parts[1].trim().toDoubleOrNull() ?: return null
+        if (!GeoMath.isValidCoordinate(lat, lon)) return null
+        return DestinationSuggestion(
+            id = "custom_coord_${String.format("%.4f_%.4f", lat, lon)}",
+            name = "Custom Target Coordinates",
+            locality = String.format("%.4f, %.4f", lat, lon),
+            lat = lat,
+            lon = lon,
+            category = "GPS Coordinate Target",
+            isLocalPreset = false
+        )
     }
 
-    private fun generateMilestoneLabels(
-        originLat: Double, originLon: Double,
-        destLat: Double, destLon: Double,
-        destName: String
-    ): List<String> {
+    private fun matchLocalPresets(normalizedLower: String): List<DestinationSuggestion> {
+        return PRESET_TRANSIT_STATIONS.filter {
+            it.name.lowercase().contains(normalizedLower) ||
+                it.locality.lowercase().contains(normalizedLower) ||
+                it.category.lowercase().contains(normalizedLower)
+        }
+    }
+
+    private fun normalizeQuery(query: String): String {
+        return query.trim().lowercase().replace(Regex("\\s+"), " ")
+    }
+
+    private fun dedupeSuggestions(items: List<DestinationSuggestion>): List<DestinationSuggestion> {
+        return items.distinctBy {
+            "${String.format("%.4f", it.lat)},${String.format("%.4f", it.lon)}"
+        }
+    }
+
+    private fun CachedPlaceEntity.toSuggestion(): DestinationSuggestion {
+        return DestinationSuggestion(
+            id = placeId,
+            name = name,
+            locality = locality,
+            lat = lat,
+            lon = lon,
+            category = category,
+            isLocalPreset = false
+        )
+    }
+
+    private fun logWarn(message: String) {
+        try {
+            Log.w(TAG, message)
+        } catch (_: RuntimeException) {
+            // Pure-JVM unit tests run without Robolectric android.util.Log stubs
+        }
+    }
+
+    private fun generateMilestoneLabels(destName: String): List<String> {
         return listOf(
             "Departure Point",
             "Mid-Corridor Sector",

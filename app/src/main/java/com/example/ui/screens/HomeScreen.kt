@@ -35,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +50,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.DestinationSuggestion
 import com.example.data.model.JourneyEntity
 import com.example.data.model.JourneyStatus
 import com.example.ui.components.DraftingGridBackground
@@ -83,10 +85,19 @@ fun HomeScreen(
         scheduledArrivalMs: Long?,
         originName: String?
     ) -> Unit)? = null,
+    onLookupTicketDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
+    initialSharedTicketText: String? = null,
+    onSharedTicketConsumed: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val theme = NocturneTheme.colors
     var showTicketSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(initialSharedTicketText) {
+        if (!initialSharedTicketText.isNullOrBlank()) {
+            showTicketSheet = true
+        }
+    }
 
     DraftingGridBackground(modifier = modifier) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -360,9 +371,15 @@ fun HomeScreen(
         if (showTicketSheet && onConfirmImportedTicket != null) {
             SmartTicketImportSheet(
                 activeJourney = activeJourney,
-                onDismiss = { showTicketSheet = false },
+                onLookupDestination = onLookupTicketDestination,
+                initialSharedText = initialSharedTicketText,
+                onDismiss = {
+                    showTicketSheet = false
+                    onSharedTicketConsumed()
+                },
                 onConfirmTicket = { destName, lat, lon, buffer, mode, pnr, schedMs, origin ->
                     showTicketSheet = false
+                    onSharedTicketConsumed()
                     onConfirmImportedTicket(destName, lat, lon, buffer, mode, pnr, schedMs, origin)
                 }
             )

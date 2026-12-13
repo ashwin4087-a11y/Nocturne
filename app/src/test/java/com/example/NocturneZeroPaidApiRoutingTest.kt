@@ -5,11 +5,6 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
-import com.example.data.api.ComputeRouteItem
-import com.example.data.api.ComputeRoutesRequest
-import com.example.data.api.ComputeRoutesResponse
-import com.example.data.api.GoogleRoutesApiService
-import com.example.data.api.RoutePolyline
 import com.example.data.db.NocturneDatabase
 import com.example.data.model.AnomalyType
 import com.example.data.model.DestinationSearchState
@@ -19,13 +14,15 @@ import com.example.data.model.RouteSearchState
 import com.example.data.model.TransitMode
 import com.example.data.repository.RoutingRepository
 import com.example.engine.AnomalyDetector
-import com.example.engine.EtaEngine
 import com.example.engine.GeoMath
+import com.example.routing.RailDataProvider
+import com.example.routing.RoadRoutingProvider
+import com.example.routing.VerifiedRailCorridor
+import com.example.routing.VerifiedRoadRoute
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,34 +32,47 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
-class NocturneGoogleMapsRoutingTest {
+class NocturneZeroPaidApiRoutingTest {
 
-    // Fake Google Routes Api Service for testing
-    private class FakeGoogleRoutesApiService(
+    private class FakeRoadRoutingProvider(
         private val shouldSucceed: Boolean = true,
-        private val distanceMeters: Long = 620_000L,
-        private val durationSeconds: String = "32400s",
-        private val polyline: String? = "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
-    ) : GoogleRoutesApiService {
-        override suspend fun computeRoutes(
-            apiKey: String,
-            fieldMask: String,
-            request: ComputeRoutesRequest
-        ): ComputeRoutesResponse {
+        private val distanceKm: Double = 580.0,
+        private val durationMinutes: Int = 480
+    ) : RoadRoutingProvider {
+        override suspend fun getRoadRoute(
+            originLat: Double,
+            originLon: Double,
+            destLat: Double,
+            destLon: Double
+        ): Result<VerifiedRoadRoute?> {
             if (!shouldSucceed) {
-                throw RuntimeException("Simulated network timeout / offline")
+                return Result.failure(RuntimeException("Simulated network timeout / offline"))
             }
-            return ComputeRoutesResponse(
-                routes = listOf(
-                    ComputeRouteItem(
-                        distanceMeters = distanceMeters,
-                        duration = durationSeconds,
-                        polyline = polyline?.let { RoutePolyline(it) },
-                        description = "Fastest route via Highway Express"
-                    )
+            return Result.success(
+                VerifiedRoadRoute(
+                    distanceKm = distanceKm,
+                    durationMinutes = durationMinutes,
+                    polylinePoints = listOf(
+                        Pair(originLat, originLon),
+                        Pair((originLat + destLat) / 2.0, (originLon + destLon) / 2.0),
+                        Pair(destLat, destLon)
+                    ),
+                    summary = "OSRM Highway Corridor",
+                    providerAttribution = "OSRM / OpenStreetMap"
                 )
             )
         }
+    }
+
+    private class FakeRailDataProvider(
+        private val corridor: VerifiedRailCorridor? = null
+    ) : RailDataProvider {
+        override suspend fun getRailCorridor(
+            originLat: Double,
+            originLon: Double,
+            destLat: Double,
+            destLon: Double
+        ): Result<VerifiedRailCorridor?> = Result.success(corridor)
     }
 
     @Test
@@ -90,19 +100,20 @@ class NocturneGoogleMapsRoutingTest {
     @Test
     fun `search behavior - handles Unicode and multilingual station names safely`() = runTest {
         val repo = RoutingRepository()
-        // Tamil query for Tirunelveli
         val states = repo.searchDestinations("திருநெல்வேலி").toList()
         assertTrue(states.isNotEmpty())
     }
 
     @Test
-    fun `routing - successful Google Routes response parsing and distance source classification`() = runTest {
-        val fakeService = FakeGoogleRoutesApiService(
-            shouldSucceed = true,
-            distanceMeters = 580_000L,
-            durationSeconds = "28800s"
+    fun `routing - separates road routing from unverified rail geometry`() = runTest {
+        val repo = RoutingRepository(
+            roadRoutingProvider = FakeRoadRoutingProvider(
+                shouldSucceed = true,
+                distanceKm = 580.0,
+                durationMinutes = 480
+            ),
+            railDataProvider = FakeRailDataProvider(corridor = null)
         )
-        val repo = RoutingRepository(fakeService, apiKeyProvider = { "test_api_key" })
 
         val states = repo.getRouteOptions(
             originLat = 13.0827,
@@ -118,26 +129,30 @@ class NocturneGoogleMapsRoutingTest {
         val routes = successState!!.routes
         assertEquals(3, routes.size)
 
-        // 1. Bus / Highway route uses mapped road distance
+        // 1. Bus / Highway route uses mapped road distance & geometry
         val busRoute = routes.first { it.mode == TransitMode.HIGHWAY_BUS }
         assertEquals(DistanceSource.MAPPED_ROUTE, busRoute.distanceSource)
         assertEquals(580.0, busRoute.distanceKm, 0.5)
-        assertEquals(480, busRoute.durationMinutes) // 28800s / 60
+        assertEquals(480, busRoute.durationMinutes)
+        assertTrue(busRoute.polylinePoints.size >= 2)
 
-        // 2. Rail route uses physical rail corridor alignment (~1.15x)
+        // 2. Rail route NEVER uses road geometry or fabricated straight-line polyline when unavailable
         val railRoute = routes.first { it.mode == TransitMode.RAIL_CORRIDOR }
         assertEquals(DistanceSource.ESTIMATED_ROUTE, railRoute.distanceSource)
+        assertTrue("Unmapped rail must not fabricate polyline points", railRoute.polylinePoints.isEmpty())
         assertTrue("Rail duration must be computed", railRoute.durationMinutes > 0)
 
-        // 3. Direct baseline uses straight-line great-circle distance
+        // 3. Direct baseline uses straight-line great-circle distance without fabricated polyline
         val directRoute = routes.first { it.mode == TransitMode.DIRECT_TERRAIN }
         assertEquals(DistanceSource.STRAIGHT_LINE_FALLBACK, directRoute.distanceSource)
+        assertTrue(directRoute.polylinePoints.isEmpty())
     }
 
     @Test
-    fun `routing - offline fallback computes corridor circuity without network crash`() = runTest {
-        val offlineService = FakeGoogleRoutesApiService(shouldSucceed = false)
-        val repo = RoutingRepository(offlineService)
+    fun `routing - offline fallback computes corridor circuity without network crash or fabricated polyline`() = runTest {
+        val repo = RoutingRepository(
+            roadRoutingProvider = FakeRoadRoutingProvider(shouldSucceed = false)
+        )
 
         val states = repo.getRouteOptions(
             originLat = 13.0827,
@@ -153,13 +168,14 @@ class NocturneGoogleMapsRoutingTest {
         val busRoute = successState!!.routes.first { it.mode == TransitMode.HIGHWAY_BUS }
         assertEquals(DistanceSource.ESTIMATED_ROUTE, busRoute.distanceSource)
         assertTrue("Estimated distance must be positive", busRoute.distanceKm > 400.0)
+        assertTrue("Offline estimated bus route must not fabricate polyline", busRoute.polylinePoints.isEmpty())
     }
 
     @Test
     fun `routing - invalid coordinates return Error state gracefully`() = runTest {
         val repo = RoutingRepository()
         val states = repo.getRouteOptions(
-            originLat = 95.0, // Invalid latitude
+            originLat = 95.0,
             originLon = 80.0,
             destLat = 8.0,
             destLon = 77.0,
@@ -171,7 +187,6 @@ class NocturneGoogleMapsRoutingTest {
 
     @Test
     fun `geomath - polyline decoding correctly decodes Google Encoded Polyline format`() {
-        // Standard sample polyline
         val encoded = "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
         val points = GeoMath.decodePolyline(encoded)
 
@@ -189,11 +204,9 @@ class NocturneGoogleMapsRoutingTest {
             Pair(10.0, 72.0)
         )
 
-        // Point exactly on the corridor segment
         val dOn = GeoMath.distanceToPolylineKm(10.0, 70.5, corridor)
         assertEquals(0.0, dOn, 0.1)
 
-        // Point 1 degree north (~111 km off corridor)
         val dOff = GeoMath.distanceToPolylineKm(11.0, 70.5, corridor)
         assertTrue("Distance off corridor should be > 100 km", dOff > 100.0)
     }
@@ -206,7 +219,6 @@ class NocturneGoogleMapsRoutingTest {
             Pair(10.0, 72.0)
         )
 
-        // 3 consecutive fixes observed 5 km north of corridor
         val recentObs = listOf(
             ObservationEntity(1, 100, 1000L, 10.05, 70.8, 60.0, 15f, 120.0),
             ObservationEntity(2, 100, 2000L, 10.05, 70.7, 60.0, 15f, 130.0),
@@ -234,7 +246,6 @@ class NocturneGoogleMapsRoutingTest {
     fun `room migration MIGRATION_2_3 - preserves version 2 data and adds routeDistanceSource`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
 
-        // 1. Create SQLite database representing Schema Version 2
         val config = SupportSQLiteOpenHelper.Configuration.builder(context)
             .name(null)
             .callback(object : SupportSQLiteOpenHelper.Callback(2) {
@@ -283,7 +294,6 @@ class NocturneGoogleMapsRoutingTest {
         val helper = FrameworkSQLiteOpenHelperFactory().create(config)
         val supportDb = helper.writableDatabase
 
-        // 2. Insert active journey in Version 2 format
         supportDb.execSQL(
             """
             INSERT INTO journeys (
@@ -301,10 +311,8 @@ class NocturneGoogleMapsRoutingTest {
             """.trimIndent()
         )
 
-        // 3. Execute MIGRATION_2_3
         NocturneDatabase.MIGRATION_2_3.migrate(supportDb)
 
-        // 4. Query to verify data preservation and new column defaults
         val cursor = supportDb.query("SELECT * FROM journeys WHERE id = 1")
         assertTrue(cursor.moveToFirst())
 

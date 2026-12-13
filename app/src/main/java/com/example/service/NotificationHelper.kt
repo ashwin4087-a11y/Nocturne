@@ -10,6 +10,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.receiver.NocturneAlarmReceiver
 import com.example.ui.AlarmActivity
 
 object NotificationHelper {
@@ -17,6 +18,7 @@ object NotificationHelper {
     const val ALARM_CHANNEL_ID = "nocturne_alarm_channel"
     const val TRACKING_NOTIFICATION_ID = 1001
     const val ALARM_NOTIFICATION_ID = 1002
+    const val RECOVERY_NOTIFICATION_ID = 1003
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -150,14 +152,26 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val dismissIntent = Intent(context, AlarmActivity::class.java).apply {
-            action = "ACTION_DISMISS_ALARM"
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        val dismissIntent = Intent(context, NocturneAlarmReceiver::class.java).apply {
+            action = NocturneAlarmReceiver.ACTION_DISMISS_ALARM
         }
-        val dismissPendingIntent = PendingIntent.getActivity(
+        val dismissPendingIntent = PendingIntent.getBroadcast(
             context,
             3,
             dismissIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val snoozeIntent = Intent(context, NocturneAlarmReceiver::class.java).apply {
+            action = NocturneAlarmReceiver.ACTION_SNOOZE_ALARM
+            putExtra("EXTRA_DESTINATION", destinationName)
+            putExtra("EXTRA_ETA", etaMinutes)
+            putExtra("EXTRA_SNOOZE_MINUTES", NocturneAlarmManager.DEFAULT_SNOOZE_MINUTES)
+        }
+        val snoozePendingIntent = PendingIntent.getBroadcast(
+            context,
+            4,
+            snoozeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -170,8 +184,41 @@ object NotificationHelper {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setFullScreenIntent(fullScreenPendingIntent, true)
             .addAction(android.R.drawable.ic_lock_power_off, "Dismiss Alarm", dismissPendingIntent)
+            .addAction(android.R.drawable.ic_popup_reminder, "Snooze 5m", snoozePendingIntent)
             .setAutoCancel(false)
             .setOngoing(true)
+            .build()
+    }
+
+    fun buildRecoveryPromptNotification(
+        context: Context,
+        destinationName: String,
+        permissionMissing: Boolean
+    ): Notification {
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            context,
+            5,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val message = if (permissionMissing) {
+            "Active journey to $destinationName paused: location permission missing. Open NOCTURNE to grant access."
+        } else {
+            "Active journey to $destinationName recovered after restart. Open NOCTURNE to resume live GPS tracking."
+        }
+
+        return NotificationCompat.Builder(context, TRACKING_CHANNEL_ID)
+            .setContentTitle("NOCTURNE: Resume Journey Tracking")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentIntent(openPendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 }

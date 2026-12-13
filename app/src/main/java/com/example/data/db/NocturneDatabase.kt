@@ -6,17 +6,26 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.data.model.CachedPlaceEntity
 import com.example.data.model.JourneyEntity
 import com.example.data.model.ObservationEntity
+import com.example.data.model.PersistedRouteEntity
 
 @Database(
-    entities = [JourneyEntity::class, ObservationEntity::class],
-    version = 4,
+    entities = [
+        JourneyEntity::class,
+        ObservationEntity::class,
+        CachedPlaceEntity::class,
+        PersistedRouteEntity::class
+    ],
+    version = 6,
     exportSchema = false
 )
 abstract class NocturneDatabase : RoomDatabase() {
     abstract fun journeyDao(): JourneyDao
     abstract fun observationDao(): ObservationDao
+    abstract fun cachedPlaceDao(): CachedPlaceDao
+    abstract fun persistedRouteDao(): PersistedRouteDao
 
     companion object {
         @Volatile
@@ -66,6 +75,68 @@ abstract class NocturneDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Migration from Schema Version 4 to Version 5:
+         * Adds persistent Room cache table for Nominatim geocoding search results.
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cached_places` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `normalizedQuery` TEXT NOT NULL,
+                        `placeId` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `locality` TEXT NOT NULL,
+                        `lat` REAL NOT NULL,
+                        `lon` REAL NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `provider` TEXT NOT NULL,
+                        `cachedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_cached_places_normalizedQuery` ON `cached_places` (`normalizedQuery`)"
+                )
+            }
+        }
+
+        /**
+         * Migration from Schema Version 5 to Version 6:
+         * Adds persistent storage for verified road and railway route geometry, provenance,
+         * route type, retrieval timestamp, and verification status without modifying existing tables.
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `persisted_routes` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `journeyId` INTEGER,
+                        `routeKey` TEXT NOT NULL,
+                        `routeType` TEXT NOT NULL,
+                        `providerName` TEXT NOT NULL,
+                        `providerProvenance` TEXT NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `distanceKm` REAL NOT NULL,
+                        `durationMinutes` INTEGER NOT NULL,
+                        `geometryJson` TEXT NOT NULL,
+                        `retrievedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_persisted_routes_routeKey` ON `persisted_routes` (`routeKey`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_persisted_routes_journeyId` ON `persisted_routes` (`journeyId`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): NocturneDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -73,7 +144,13 @@ abstract class NocturneDatabase : RoomDatabase() {
                     NocturneDatabase::class.java,
                     "nocturne_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6
+                    )
                     .build()
                 INSTANCE = instance
                 instance

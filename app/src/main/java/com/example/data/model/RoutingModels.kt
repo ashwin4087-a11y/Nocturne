@@ -34,7 +34,11 @@ data class RouteOption(
     val encodedPolyline: String? = null,
     val polylinePoints: List<Pair<Double, Double>> = emptyList(),
     val corridorMilestones: List<String> = emptyList(),
-    val warningNotice: String? = null
+    val warningNotice: String? = null,
+    val providerName: String? = null,
+    val providerProvenance: String? = null,
+    val verificationStatus: String = "UNVERIFIED",
+    val retrievedAtMs: Long? = null
 )
 
 sealed interface RouteSearchState {
@@ -51,7 +55,11 @@ sealed interface RouteSearchState {
 sealed interface DestinationSearchState {
     data object Idle : DestinationSearchState
     data object Searching : DestinationSearchState
-    data class Success(val suggestions: List<DestinationSuggestion>) : DestinationSearchState
+    data class Success(
+        val suggestions: List<DestinationSuggestion>,
+        val isFromCache: Boolean = false,
+        val notice: String? = null
+    ) : DestinationSearchState
     data class NoResults(val query: String) : DestinationSearchState
     data class Error(val message: String) : DestinationSearchState
 }

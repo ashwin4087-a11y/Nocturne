@@ -9,6 +9,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,8 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -44,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.MainActivity
 import com.example.NocturneApplication
+import com.example.data.model.ThemePreference
+import com.example.receiver.NocturneAlarmReceiver
 import com.example.service.NocturneAlarmManager
 import com.example.service.NocturneTrackingService
 import com.example.ui.components.HardShadowBox
@@ -53,9 +58,10 @@ import com.example.ui.components.TactileButton
 import com.example.ui.components.TricolorStripe
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.NocturneTheme
-import kotlinx.coroutines.CoroutineScope
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class AlarmActivity : ComponentActivity() {
 
@@ -79,16 +85,44 @@ class AlarmActivity : ComponentActivity() {
             )
         }
 
+        if (intent?.action == NocturneAlarmReceiver.ACTION_DISMISS_ALARM || intent?.action == "ACTION_DISMISS_ALARM") {
+            NocturneAlarmManager.stopSoundAndVibration(this)
+            finish()
+            return
+        }
+
         val destinationName = intent.getStringExtra("EXTRA_DESTINATION") ?: "Your Destination"
         val etaMinutes = intent.getIntExtra("EXTRA_ETA", 30)
+        val settingsRepo = (application as? NocturneApplication)?.userSettingsRepository
+
+        lifecycleScope.launch {
+            var observedRinging = false
+            NocturneAlarmManager.isAlarmRinging.collect { ringing ->
+                if (ringing) {
+                    observedRinging = true
+                } else if (observedRinging) {
+                    finish()
+                }
+            }
+        }
 
         setContent {
-            MyApplicationTheme {
+            val themePref = settingsRepo?.themeFlow?.collectAsState()?.value ?: ThemePreference.SYSTEM
+            val isDark = when (themePref) {
+                ThemePreference.SYSTEM -> isSystemInDarkTheme()
+                ThemePreference.LIGHT -> false
+                ThemePreference.DARK -> true
+            }
+
+            MyApplicationTheme(darkTheme = isDark) {
                 AlarmWakeScreen(
                     destinationName = destinationName,
                     etaMinutes = etaMinutes,
                     onDismissAndEnd = {
                         dismissAlarmAndEndJourney()
+                    },
+                    onSnooze = {
+                        snoozeAlarm(destinationName, etaMinutes)
                     },
                     onKeepTracking = {
                         keepTrackingAndSilence()
@@ -98,24 +132,38 @@ class AlarmActivity : ComponentActivity() {
         }
     }
 
+    private fun snoozeAlarm(destinationName: String, etaMinutes: Int) {
+        NocturneAlarmManager.snoozeAlarm(this, destinationName, etaMinutes)
+        finish()
+    }
+
     private fun dismissAlarmAndEndJourney() {
-        NocturneAlarmManager.stopSoundAndVibration(this)
+        NocturneAlarmManager.cancelAlarm(this)
+
+        try {
+            val stopIntent = Intent(this, NocturneTrackingService::class.java).apply {
+                action = NocturneTrackingService.ACTION_STOP_TRACKING
+            }
+            startService(stopIntent)
+        } catch (_: Exception) {}
 
         val app = application as? NocturneApplication
-        app?.let {
-            CoroutineScope(Dispatchers.IO).launch {
-                val active = it.journeyRepository.getActiveJourneyDirect()
-                if (active != null) {
-                    it.journeyRepository.endJourney(active.id, completed = true)
+        if (app != null) {
+            lifecycleScope.launch {
+                withContext(Dispatchers.IO) {
+                    val active = app.journeyRepository.getActiveJourneyDirect()
+                    if (active != null) {
+                        app.journeyRepository.endJourney(active.id, completed = true)
+                    }
                 }
+                navigateToMainAndFinish()
             }
+        } else {
+            navigateToMainAndFinish()
         }
+    }
 
-        val stopIntent = Intent(this, NocturneTrackingService::class.java).apply {
-            action = NocturneTrackingService.ACTION_STOP_TRACKING
-        }
-        startService(stopIntent)
-
+    private fun navigateToMainAndFinish() {
         val mainIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -138,6 +186,7 @@ fun AlarmWakeScreen(
     destinationName: String,
     etaMinutes: Int,
     onDismissAndEnd: () -> Unit,
+    onSnooze: () -> Unit = {},
     onKeepTracking: () -> Unit
 ) {
     val theme = NocturneTheme.colors
@@ -256,6 +305,16 @@ fun AlarmWakeScreen(
                     icon = Icons.Default.Close,
                     testTag = "alarm_dismiss_button",
                     minHeight = 64.dp,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                TactileButton(
+                    text = "SNOOZE 5 MINUTES",
+                    onClick = onSnooze,
+                    icon = Icons.Default.Alarm,
+                    testTag = "alarm_snooze_button",
+                    backgroundColor = Color(0xFF1D4D7C),
+                    minHeight = 56.dp,
                     modifier = Modifier.fillMaxWidth()
                 )
 

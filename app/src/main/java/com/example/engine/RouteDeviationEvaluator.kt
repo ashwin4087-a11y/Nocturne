@@ -11,10 +11,11 @@ object RouteDeviationEvaluator {
     const val SUSPECT_DEVIATION_THRESHOLD_KM = 1.2
     const val REQUIRED_CONSECUTIVE_FIXES = 2
     const val STALE_GPS_THRESHOLD_MS = 60_000L // 60 seconds
+    const val MAX_DEVIATION_ACCURACY_METERS = 120f
 
     /**
-     * Evaluates current vehicle position against the active reference corridor.
-     * Guaranteed to never classify stale GPS or missing geometry as a confirmed route deviation.
+     * Evaluates current vehicle position against the active verified reference corridor.
+     * Guaranteed to never classify stale GPS, noisy fixes, or unverified/missing geometry as a confirmed route deviation.
      */
     fun evaluate(
         currentLat: Double?,
@@ -25,23 +26,32 @@ object RouteDeviationEvaluator {
         referencePolyline: List<Pair<Double, Double>>,
         recentObservations: List<ObservationEntity>,
         previousState: RouteDeviationState = RouteDeviationState.NORMAL,
-        consecutiveOffTrackCount: Int = 0
+        consecutiveOffTrackCount: Int = 0,
+        isGeometryVerified: Boolean = true
     ): RouteDeviationEvaluation {
-        // 1. Missing or unmapped geometry
-        if (referencePolyline.size < 2) {
+        // 1. Missing, invalid, or unverified geometry disables deviation detection
+        if (!isGeometryVerified ||
+            referencePolyline.size < 2 ||
+            referencePolyline.any { !GeoMath.isValidCoordinate(it.first, it.second) }
+        ) {
             return RouteDeviationEvaluation(
                 state = RouteDeviationState.UNAVAILABLE_GEOMETRY,
                 crossTrackDistanceKm = 0.0,
                 effectiveDeviationKm = 0.0,
                 thresholdKm = DEVIATION_TRIGGER_THRESHOLD_KM,
                 consecutiveFixCount = 0,
-                explanation = "Reference route geometry not mapped for this service. Using mathematical corridor circuity model."
+                explanation = "Reference route geometry unverified or not mapped for this service; deviation detection disabled (using mathematical corridor circuity model)."
             )
         }
 
         // 2. Missing or Stale GPS fix
         val fixAgeMs = currentTimeMs - lastFixTimestamp
-        if (currentLat == null || currentLon == null || lastFixTimestamp <= 0L || fixAgeMs > STALE_GPS_THRESHOLD_MS) {
+        if (currentLat == null ||
+            currentLon == null ||
+            !GeoMath.isValidCoordinate(currentLat, currentLon) ||
+            lastFixTimestamp <= 0L ||
+            fixAgeMs > STALE_GPS_THRESHOLD_MS
+        ) {
             val ageSec = if (lastFixTimestamp > 0L) (fixAgeMs / 1000).toInt() else 0
             return RouteDeviationEvaluation(
                 state = RouteDeviationState.STALE_GPS,
@@ -53,8 +63,28 @@ object RouteDeviationEvaluator {
             )
         }
 
-        // 3. Compute cross-track distance using Haversine segment projection
-        val rawCrossTrackKm = GeoMath.distanceToPolylineKm(currentLat, currentLon, referencePolyline)
+        // 3. Reject noisy / low-accuracy GPS readings before triggering or advancing deviation state
+        if (!GeoMath.isValidAccuracy(currentAccuracyMeters) || currentAccuracyMeters > MAX_DEVIATION_ACCURACY_METERS) {
+            val safeState = when (previousState) {
+                RouteDeviationState.CONFIRMED_DEVIATION,
+                RouteDeviationState.POSSIBLE_DEVIATION -> previousState
+                else -> RouteDeviationState.NORMAL
+            }
+            val safeCount = if (safeState == RouteDeviationState.NORMAL) 0 else consecutiveOffTrackCount
+            return RouteDeviationEvaluation(
+                state = safeState,
+                crossTrackDistanceKm = 0.0,
+                effectiveDeviationKm = 0.0,
+                thresholdKm = DEVIATION_TRIGGER_THRESHOLD_KM,
+                consecutiveFixCount = safeCount,
+                explanation = "Noisy GPS reading (±${currentAccuracyMeters.toInt()}m > ${MAX_DEVIATION_ACCURACY_METERS.toInt()}m threshold); corridor deviation check skipped."
+            )
+        }
+
+        // 4. Compute cross-track distance using Haversine segment projection
+        val projection = GeoMath.projectOntoPolyline(currentLat, currentLon, referencePolyline)
+        val rawCrossTrackKm = projection?.crossTrackKm
+            ?: GeoMath.distanceToPolylineKm(currentLat, currentLon, referencePolyline)
         // Subtract horizontal GPS accuracy error bound to prevent noisy fixes from false alarming
         val accuracyKm = (currentAccuracyMeters / 1000.0).coerceAtLeast(0.0)
         val effectiveDeviationKm = (rawCrossTrackKm - accuracyKm).coerceAtLeast(0.0)
@@ -78,11 +108,18 @@ object RouteDeviationEvaluator {
 
         // 5. Check if effective deviation meets or exceeds trigger threshold
         if (effectiveDeviationKm >= DEVIATION_TRIGGER_THRESHOLD_KM) {
-            // Count recent observations confirming deviation to protect against single-point glitches
+            // Count reliable recent observations confirming deviation to protect against single-point glitches
             val sustainedObservationsCount = recentObservations.take(4).count { obs ->
-                val d = GeoMath.distanceToPolylineKm(obs.lat, obs.lon, referencePolyline)
-                val eff = (d - (obs.accuracyMeters / 1000.0)).coerceAtLeast(0.0)
-                eff >= (DEVIATION_TRIGGER_THRESHOLD_KM * 0.75) // within 75% of threshold
+                if (!GeoMath.isValidAccuracy(obs.accuracyMeters) ||
+                    obs.accuracyMeters > MAX_DEVIATION_ACCURACY_METERS ||
+                    !GeoMath.isValidCoordinate(obs.lat, obs.lon)
+                ) {
+                    false
+                } else {
+                    val d = GeoMath.distanceToPolylineKm(obs.lat, obs.lon, referencePolyline)
+                    val eff = (d - (obs.accuracyMeters / 1000.0)).coerceAtLeast(0.0)
+                    eff >= (DEVIATION_TRIGGER_THRESHOLD_KM * 0.75) // within 75% of threshold
+                }
             }
 
             val newCount = consecutiveOffTrackCount + 1
@@ -108,7 +145,7 @@ object RouteDeviationEvaluator {
             }
         }
 
-        // 6. Between recovery threshold and trigger threshold
+        // 6. Hysteresis zone between recovery threshold (0.8 km) and trigger threshold (2.0 km)
         if (previousState == RouteDeviationState.CONFIRMED_DEVIATION) {
             // Maintain confirmed state until recovered below RECOVERY_HYSTERESIS_THRESHOLD_KM (Hysteresis)
             return RouteDeviationEvaluation(
@@ -121,13 +158,18 @@ object RouteDeviationEvaluator {
             )
         }
 
-        if (effectiveDeviationKm >= SUSPECT_DEVIATION_THRESHOLD_KM) {
+        if (effectiveDeviationKm >= SUSPECT_DEVIATION_THRESHOLD_KM || previousState == RouteDeviationState.POSSIBLE_DEVIATION) {
+            val heldCount = if (previousState == RouteDeviationState.POSSIBLE_DEVIATION) {
+                maxOf(1, consecutiveOffTrackCount)
+            } else {
+                1
+            }
             return RouteDeviationEvaluation(
                 state = RouteDeviationState.POSSIBLE_DEVIATION,
                 crossTrackDistanceKm = rawCrossTrackKm,
                 effectiveDeviationKm = effectiveDeviationKm,
                 thresholdKm = DEVIATION_TRIGGER_THRESHOLD_KM,
-                consecutiveFixCount = 1,
+                consecutiveFixCount = heldCount,
                 explanation = "Elevated corridor divergence (~${formatKm(rawCrossTrackKm)} km). Monitoring for sustained reroute."
             )
         }

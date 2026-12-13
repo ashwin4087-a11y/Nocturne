@@ -68,7 +68,7 @@ object TicketParser {
         // 2. Extract PNR / Booking Reference
         // Matches patterns like: PNR: 1234567890, PNR No: 452-1234567, Booking Ref: ABC123D, Ticket #: 892312
         var pnr: String? = null
-        val pnrRegex = Pattern.compile("(?i)(?:pnr|booking\\s*(?:ref|id|no)?|ticket\\s*(?:no|id|#)?|reservation\\s*no)[:\\s#-]*([a-z0-9-]{5,15})")
+        val pnrRegex = Pattern.compile("(?i)\\b(?:pnr(?:\\s*no)?|booking\\s*(?:ref|reference|id|no|#)|ticket\\s*(?:no|number|id|#)|reservation\\s*(?:no|id|ref))[:\\s#-]*((?=.*\\d)[a-z0-9-]{5,15})")
         val pnrMatcher = pnrRegex.matcher(sanitized)
         if (pnrMatcher.find()) {
             pnr = pnrMatcher.group(1)?.uppercase()
@@ -182,7 +182,7 @@ object TicketParser {
         return if (cleaned.length >= 3) cleaned else null
     }
 
-    private fun parseTimeToTimestamp(timeStr: String?): Long? {
+    fun parseTimeToTimestamp(timeStr: String?): Long? {
         if (timeStr == null) return null
         try {
             val now = Calendar.getInstance()
