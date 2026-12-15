@@ -49,12 +49,39 @@ class NocturneAlarmReceiver : BroadcastReceiver() {
             }
             ACTION_DISMISS_ALARM -> {
                 NocturneAlarmManager.dismissAlarmKeepTracking(appCtx)
+                val pendingResult = try { goAsync() } catch (_: Exception) { null }
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        NocturneDatabase.getInstance(appCtx)
+                            .journeyDao()
+                            .updateActiveSnoozeTriggerAtMs(0L)
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingResult?.finish()
+                    }
+                }
             }
             ACTION_SNOOZE_ALARM -> {
                 val destination = intent.getStringExtra("EXTRA_DESTINATION") ?: "Your Destination"
                 val eta = intent.getIntExtra("EXTRA_ETA", 30)
                 val snoozeMin = intent.getIntExtra("EXTRA_SNOOZE_MINUTES", NocturneAlarmManager.DEFAULT_SNOOZE_MINUTES)
-                NocturneAlarmManager.snoozeAlarm(appCtx, destination, eta, snoozeMin)
+                val status = NocturneAlarmManager.snoozeAlarm(appCtx, destination, eta, snoozeMin)
+                val scheduledMs = if (status != com.example.service.AlarmScheduleStatus.FAILED) {
+                    NocturneAlarmManager.lastSnoozeTriggerAtMs
+                } else {
+                    0L
+                }
+                val pendingResult = try { goAsync() } catch (_: Exception) { null }
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        NocturneDatabase.getInstance(appCtx)
+                            .journeyDao()
+                            .updateActiveSnoozeTriggerAtMs(scheduledMs)
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingResult?.finish()
+                    }
+                }
             }
         }
     }

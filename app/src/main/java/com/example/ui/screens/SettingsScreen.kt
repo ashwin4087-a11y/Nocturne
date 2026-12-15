@@ -1,7 +1,11 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,38 +15,55 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Alarm
-import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.model.ReadinessItem
+import com.example.data.model.SimulationScenario
 import com.example.data.model.ThemePreference
-import com.example.ui.components.DraftingGridBackground
-import com.example.ui.components.HardShadowBox
+import com.example.ui.components.ActionRow
 import com.example.ui.components.NocturneBrandLogo
-import com.example.ui.components.PerforatedTicketSlip
-import com.example.ui.components.TactileButton
-import com.example.ui.components.TricolorStripe
+import com.example.ui.components.NocturneButton
+import com.example.ui.components.NocturneHairlineDivider
+import com.example.ui.components.NocturneScreenScaffoldBackground
+import com.example.ui.components.NocturneScreenTopBar
+import com.example.ui.components.SectionHeader
+import com.example.ui.components.nocturneEditorialContentPadding
+import com.example.ui.theme.NocturneNumericTypography
 import com.example.ui.theme.NocturneTheme
 
 @Composable
@@ -53,305 +74,455 @@ fun SettingsScreen(
     onSelectDefaultBuffer: (Int) -> Unit,
     onClearHistory: () -> Unit,
     onBack: () -> Unit,
+    readinessItems: List<ReadinessItem> = emptyList(),
+    isExactAlarmPermitted: Boolean = true,
+    onRefreshPermissions: () -> Unit = {},
+    onNavigateToReadiness: () -> Unit = {},
+    currentScenario: SimulationScenario = SimulationScenario.REAL_GPS,
+    onSelectScenario: (SimulationScenario) -> Unit = {},
+    onTriggerTestAlarm: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val theme = NocturneTheme.colors
-    val bufferOptions = listOf(15, 20, 30, 45, 60)
+    val colors = NocturneTheme.colors
+    val spacing = NocturneTheme.spacing
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val bufferOptions = com.example.data.repository.UserSettingsRepository.SUPPORTED_WAKE_UP_BUFFERS
 
-    DraftingGridBackground(modifier = modifier) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(theme.surface)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.testTag("settings_back_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = theme.ink
-                    )
-                }
-                Spacer(modifier = Modifier.width(6.dp))
-                Column {
-                    Text(
-                        text = "SETTINGS & PRIVACY",
-                        color = theme.ink,
-                        fontSize = 16.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
-                    )
-                    Text(
-                        text = "SYSTEM PREFERENCES & AUDIT CONTROLS",
-                        color = theme.muted,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
+
+    // Reflect OS permission updates cleanly when returning from Android Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRefreshPermissions()
             }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-            TricolorStripe()
+    val fineReady = readinessItems.firstOrNull { it.key == "FINE_LOCATION" }?.isReady
+    val bgReady = readinessItems.firstOrNull { it.key == "BG_LOCATION" }?.isReady
 
-            LazyColumn(
+    NocturneScreenScaffoldBackground(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            NocturneScreenTopBar(
+                title = "Settings",
+                onBack = onBack,
+                backTestTag = "settings_back_button"
+            )
+
+            Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(
+                        nocturneEditorialContentPadding(
+                            horizontal = spacing.screenMargin,
+                            top = 8.dp,
+                            bottom = 32.dp
+                        )
+                    )
             ) {
-                // Appearance Theme Preference
-                item {
-                    HardShadowBox(backgroundColor = theme.surface) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.DarkMode,
-                                    contentDescription = null,
-                                    tint = theme.navy,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "APPEARANCE MODE",
-                                    color = theme.ink,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
+                // 1. Journey Preferences: Appearance + Default Wake-Up Buffer
+                SectionHeader(title = "Journey preferences")
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                            Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Appearance",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.ink
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Match Android system theme or fix Light / Dark appearance.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.muted
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                            Text(
-                                text = "Select high-contrast drafting canvas (Light), night transit instrument panel (Dark), or match Android device setting.",
-                                color = theme.muted,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp
-                            )
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val themes = listOf(
+                            ThemePreference.SYSTEM to "System",
+                            ThemePreference.LIGHT to "Light",
+                            ThemePreference.DARK to "Dark"
+                        )
+                        themes.forEach { (pref, label) ->
+                            val isSelected = currentTheme == pref
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                                    .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                                    .background(if (isSelected) colors.primaryActionBg else colors.surfaceSubtle)
+                                    .semantics { selected = isSelected }
+                                    .clickable(role = Role.RadioButton) { onSelectTheme(pref) }
+                                    .testTag("settings_theme_${pref.name.lowercase()}"),
+                                contentAlignment = Alignment.Center
                             ) {
-                                val themes = listOf(
-                                    ThemePreference.SYSTEM to "SYSTEM",
-                                    ThemePreference.LIGHT to "LIGHT",
-                                    ThemePreference.DARK to "DARK"
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (isSelected) colors.primaryActionFg else colors.ink
                                 )
-
-                                themes.forEach { (pref, label) ->
-                                    val isSelected = currentTheme == pref
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(42.dp)
-                                            .background(
-                                                if (isSelected) theme.navy else theme.bg,
-                                                RoundedCornerShape(2.dp)
-                                            )
-                                            .border(
-                                                1.5.dp,
-                                                if (isSelected) theme.navyDeep else theme.border,
-                                                RoundedCornerShape(2.dp)
-                                            )
-                                            .clickable { onSelectTheme(pref) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            color = if (isSelected) Color.White else theme.ink,
-                                            fontSize = 12.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
-                }
 
-                // Default Wake-Up Buffer
-                item {
-                    HardShadowBox(backgroundColor = theme.surface) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.Alarm,
-                                    contentDescription = null,
-                                    tint = theme.warnText,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "DEFAULT WAKE-UP BUFFER",
-                                    color = theme.ink,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
+                    Spacer(modifier = Modifier.height(20.dp))
 
-                            Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        Text(
+                            text = "Default wake-up buffer",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.ink
+                        )
+                        Text(
+                            text = "${defaultBufferMinutes}m prior",
+                            style = NocturneNumericTypography.metricCaption.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.warnText
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Pre-selected for new trips and imported tickets (default: 15 minutes).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.muted
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                            Text(
-                                text = "Pre-selected buffer for new journeys (default: 30 minutes).",
-                                color = theme.muted,
-                                fontSize = 12.sp
-                            )
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        bufferOptions.forEach { buf ->
+                            val isSelected = buf == defaultBufferMinutes
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                                    .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                                    .background(if (isSelected) colors.primaryActionBg else colors.surfaceSubtle)
+                                    .semantics { selected = isSelected }
+                                    .clickable(role = Role.RadioButton) { onSelectDefaultBuffer(buf) }
+                                    .testTag("settings_buffer_${buf}m"),
+                                contentAlignment = Alignment.Center
                             ) {
-                                bufferOptions.forEach { buf ->
-                                    val isSelected = buf == defaultBufferMinutes
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(38.dp)
-                                            .background(
-                                                if (isSelected) theme.navy else theme.bg,
-                                                RoundedCornerShape(2.dp)
-                                            )
-                                            .border(
-                                                1.5.dp,
-                                                if (isSelected) theme.navyDeep else theme.border,
-                                                RoundedCornerShape(2.dp)
-                                            )
-                                            .clickable { onSelectDefaultBuffer(buf) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "${buf}m",
-                                            color = if (isSelected) Color.White else theme.ink,
-                                            fontSize = 12.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
+                                Text(
+                                    text = "${buf}m",
+                                    style = NocturneNumericTypography.metricCaption.copy(
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = if (isSelected) colors.primaryActionFg else colors.ink
+                                )
                             }
                         }
                     }
-                }
 
-                // Data Privacy & Deletion
-                item {
-                    HardShadowBox(backgroundColor = theme.surface) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.Lock,
-                                    contentDescription = null,
-                                    tint = theme.okText,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "DATA LOCALITY & PRIVACY",
-                                    color = theme.ink,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
+                Spacer(modifier = Modifier.height(22.dp))
+                NocturneHairlineDivider()
+                Spacer(modifier = Modifier.height(18.dp))
 
-                            Spacer(modifier = Modifier.height(6.dp))
+                // 2. Permissions & Alarm Delivery Status (updates live on ON_RESUME)
+                SectionHeader(title = "Permissions & alarm timing")
+                    Spacer(modifier = Modifier.height(6.dp))
 
-                            Text(
-                                text = "All GPS observations, journeys, and ETA calculations remain strictly on your device in a local Room database. No server upload occurs.",
-                                color = theme.muted,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp
+                    val locationSummary = when {
+                        fineReady == true && bgReady == true -> "Precise & background GPS enabled"
+                        fineReady == true -> "Precise GPS while app active"
+                        fineReady == false -> "Precise location needed"
+                        else -> "Tap to inspect Android permissions"
+                    }
+                    ActionRow(
+                        title = "Location & device readiness",
+                        subtitle = locationSummary,
+                        onClick = onNavigateToReadiness,
+                        modifier = Modifier.testTag("settings_location_permissions_row"),
+                        trailing = {
+                            StatusDotText(
+                                text = if (fineReady == true) "Ready" else "Review",
+                                isPositive = fineReady == true
                             )
+                        }
+                    )
 
-                            Spacer(modifier = Modifier.height(14.dp))
+                    val alarmSubtitle = if (isExactAlarmPermitted) {
+                        "Exact AlarmManager wake-up and snooze timing enabled"
+                    } else {
+                        "Restricted by Android — using inexact setAndAllowWhileIdle() fallback"
+                    }
+                    ActionRow(
+                        title = "Exact alarms (Alarms & reminders)",
+                        subtitle = alarmSubtitle,
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                val exactIntent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                }
+                                val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                }
+                                try {
+                                    context.startActivity(exactIntent)
+                                } catch (_: Exception) {
+                                    context.startActivity(fallback)
+                                }
+                            } else {
+                                onNavigateToReadiness()
+                            }
+                        },
+                        showBottomDivider = false,
+                        modifier = Modifier.testTag("settings_exact_alarm_row"),
+                        trailing = {
+                            StatusDotText(
+                                text = if (isExactAlarmPermitted) "Exact" else "Inexact",
+                                isPositive = isExactAlarmPermitted
+                            )
+                        }
+                    )
 
-                            TactileButton(
-                                text = "DELETE ALL JOURNEY HISTORY",
-                                onClick = onClearHistory,
-                                isDanger = true,
-                                icon = Icons.Default.Delete,
-                                testTag = "clear_history_button",
+                Spacer(modifier = Modifier.height(14.dp))
+                NocturneHairlineDivider()
+                Spacer(modifier = Modifier.height(18.dp))
+
+                // 3. Data Locality & Confirmation-Protected History Deletion
+                SectionHeader(title = "Data locality & privacy")
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "All GPS observations, journeys, cached searches, and ETA estimates stay strictly on your device in local Room storage. Nothing is uploaded.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.muted
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    NocturneButton(
+                        text = "Delete all journey history",
+                        onClick = { showClearHistoryDialog = true },
+                        isSoftDanger = true,
+                        minHeight = 48.dp,
+                        testTag = "clear_history_button",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                Spacer(modifier = Modifier.height(22.dp))
+                NocturneHairlineDivider()
+                Spacer(modifier = Modifier.height(18.dp))
+
+                // 4. App Information & Honest Limitations
+                SectionHeader(title = "Honest reliability & about")
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LimitationLine("NOCTURNE is an assistive transit companion, not a safety or arrival guarantee.")
+                        LimitationLine("GPS tracking and local wake-up alarms never require mobile data or a backend server.")
+                        LimitationLine("OSRM road corridors estimate intercity highway routes; actual bus operator stops and detours may vary.")
+                        LimitationLine("Railway monitoring activates only when verified OpenStreetMap track geometry is established.")
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        NocturneBrandLogo(
+                            size = 38.dp,
+                            onDarkSurface = colors.isDark,
+                            hasBackgroundPadding = false,
+                            contentDescription = "NOCTURNE Official Symbol"
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Nocturne v1.0",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.ink
+                            )
+                            Text(
+                                text = "Someone ought to know when you get there.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.muted
+                            )
+                        }
+                    }
+
+                Spacer(modifier = Modifier.height(22.dp))
+                NocturneHairlineDivider()
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // 5. Clearly Separated Advanced Section: Diagnostics & Field Simulator
+                SectionHeader(
+                        title = "Advanced",
+                        trailing = "Field verification"
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                            .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                            .clickable(role = Role.Button) { showDiagnostics = !showDiagnostics }
+                            .padding(vertical = 8.dp)
+                            .testTag("settings_diagnostics_toggle"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Diagnostics & field simulator",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.ink
+                            )
+                            Text(
+                                text = "Simulate movement profiles or trigger a test wake-up alarm.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.muted
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showDiagnostics) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (showDiagnostics) "Hide diagnostics" else "Show diagnostics",
+                            tint = colors.muted
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showDiagnostics) {
+                        val scenarios = listOf(
+                            SimulationScenario.REAL_GPS to "Real hardware GPS",
+                            SimulationScenario.STEADY_CRUISE to "Steady cruise (65 km/h)",
+                            SimulationScenario.EXTENDED_REST_STOP to "Extended stop (0 km/h)",
+                            SimulationScenario.EARLY_FAST_RUN to "Early fast run (105 km/h)",
+                            SimulationScenario.OFF_ROUTE_DIVERSION to "Route diversion",
+                            SimulationScenario.GPS_TUNNEL_BLACKOUT to "GPS signal blackout"
+                        )
+                        Column(
+                            modifier = Modifier.padding(top = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            scenarios.forEach { (scen, label) ->
+                                val isSelected = currentScenario == scen
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                                        .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                                        .background(if (isSelected) colors.primaryActionBg else colors.surfaceSubtle)
+                                        .semantics { selected = isSelected }
+                                        .clickable(role = Role.RadioButton) { onSelectScenario(scen) }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    Text(
+                                        text = if (isSelected) "• $label" else label,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = if (isSelected) colors.primaryActionFg else colors.ink
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            NocturneButton(
+                                text = "Fire test wake-up alarm",
+                                onClick = onTriggerTestAlarm,
+                                isSecondary = true,
+                                icon = Icons.Default.NotificationsActive,
+                                minHeight = 48.dp,
+                                testTag = "test_alarm_button",
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
                     }
-                }
-
-                // Honest Transparency Card
-                item {
-                    PerforatedTicketSlip {
-                        Column {
-                            Text(
-                                text = "PRODUCT PRINCIPLES & LIMITATIONS",
-                                color = theme.muted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "• NOCTURNE is an assistive transit tool, not an absolute guarantee of arrival or personal safety.\n" +
-                                        "• The core local alarm never requires a backend connection or network connectivity to trigger.\n" +
-                                        "• When GPS is degraded, the app transparently communicates uncertainty rather than showing misleading precision.\n" +
-                                        "• If exact alarm permissions are restricted by Android OS, alarms fallback to inexact delivery and will alert via high-priority heads-up notification upon location threshold entry.",
-                                color = theme.ink,
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp
-                            )
-                        }
-                    }
-                }
-
-                // Official NOCTURNE Brand Identification Card
-                item {
-                    HardShadowBox(backgroundColor = theme.surface) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            NocturneBrandLogo(
-                                size = 48.dp,
-                                onDarkSurface = theme.surface.luminance() < 0.5f,
-                                contentDescription = "NOCTURNE Official Symbol"
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column {
-                                Text(
-                                    text = "NOCTURNE v1.0",
-                                    color = theme.ink,
-                                    fontSize = 14.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.sp
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "Trust-First Analog Transit Intelligence\nOffline-ready local positioning engine",
-                                    color = theme.muted,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    lineHeight = 14.sp
-                                )
-                            }
-                        }
-                    }
-                }
             }
         }
     }
+
+    // Confirmation Dialog Protecting Destructive History Deletion
+    if (showClearHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryDialog = false },
+            containerColor = colors.surface,
+            titleContentColor = colors.ink,
+            textContentColor = colors.muted,
+            title = {
+                Text(
+                    text = "Delete all journey history?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = "This permanently removes all logged past trips and telemetry observations from local Room storage. Any active journey remains running.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearHistoryDialog = false
+                        onClearHistory()
+                    },
+                    modifier = Modifier
+                        .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                        .testTag("confirm_clear_history_button")
+                ) {
+                    Text(
+                        text = "Delete history",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.dangerText
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showClearHistoryDialog = false },
+                    modifier = Modifier.heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                ) {
+                    Text(
+                        text = "Cancel",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.ink
+                    )
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun StatusDotText(
+    text: String,
+    isPositive: Boolean
+) {
+    val colors = NocturneTheme.colors
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .background(if (isPositive) colors.ok else colors.warn, CircleShape)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = if (isPositive) colors.okText else colors.warnText
+        )
+    }
+}
+
+@Composable
+private fun LimitationLine(text: String) {
+    Text(
+        text = "• $text",
+        style = MaterialTheme.typography.bodyMedium,
+        color = NocturneTheme.colors.muted
+    )
 }

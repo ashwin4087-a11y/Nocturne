@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -227,7 +229,9 @@ fun AlarmWakeScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(20.dp),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -235,7 +239,7 @@ fun AlarmWakeScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Spacer(modifier = Modifier.height(30.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // High-visibility hazard banner
                 HazardStripeBanner(
@@ -323,13 +327,14 @@ fun AlarmWakeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 24.dp),
+                    .padding(bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 TactileButton(
                     text = "DISMISS & COMPLETE JOURNEY",
                     onClick = onDismissAndEnd,
-                    isDanger = true,
+                    backgroundColor = Color(0xFFC95C5C),
+                    textColor = Color.White,
                     icon = Icons.Default.Close,
                     testTag = "alarm_dismiss_button",
                     minHeight = 64.dp,
@@ -342,6 +347,7 @@ fun AlarmWakeScreen(
                     icon = Icons.Default.Alarm,
                     testTag = "alarm_snooze_button",
                     backgroundColor = Color(0xFF1D4D7C),
+                    textColor = Color.White,
                     minHeight = 56.dp,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -349,7 +355,8 @@ fun AlarmWakeScreen(
                 TactileButton(
                     text = "I'M AWAKE (KEEP TRACKING)",
                     onClick = onKeepTracking,
-                    isSecondary = true,
+                    backgroundColor = Color(0xFF152D48),
+                    textColor = Color(0xFFF2F5F8),
                     icon = Icons.Default.CheckCircle,
                     testTag = "alarm_keep_tracking_button",
                     minHeight = 64.dp,

@@ -1,14 +1,16 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,40 +19,56 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.BatteryAlert
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GpsFixed
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.ReadinessItem
-import com.example.ui.components.DraftingGridBackground
-import com.example.ui.components.HardShadowBox
-import com.example.ui.components.PerforatedTicketSlip
-import com.example.ui.components.StatusStamp
-import com.example.ui.components.TactileButton
-import com.example.ui.components.TricolorStripe
+import com.example.ui.components.ActionRow
+import com.example.ui.components.NocturneButton
+import com.example.ui.components.NocturneHairlineDivider
+import com.example.ui.components.NocturneScreenScaffoldBackground
+import com.example.ui.components.NocturneScreenTopBar
+import com.example.ui.components.NocturneTone
+import com.example.ui.components.SectionHeader
+import com.example.ui.components.StatusLine
+import com.example.ui.components.nocturneEditorialContentPadding
 import com.example.ui.theme.NocturneTheme
 
 @Composable
@@ -60,8 +78,34 @@ fun ReadinessCheckScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val theme = NocturneTheme.colors
+    val colors = NocturneTheme.colors
+    val spacing = NocturneTheme.spacing
     val context = LocalContext.current
+    val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var locationPromptedOnce by remember { mutableStateOf(false) }
+    var notifPromptedOnce by remember { mutableStateOf(false) }
+    var bgPromptedOnce by remember { mutableStateOf(false) }
+    var showSleepTips by remember { mutableStateOf(false) }
+
+    // Never assume permission was granted just because Settings opened; verify on actual OS resume.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRefresh()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val openAppSettings = {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+        }
+        context.startActivity(intent)
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -69,214 +113,461 @@ fun ReadinessCheckScreen(
         onRefresh()
     }
 
-    DraftingGridBackground(modifier = modifier) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(theme.surface)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.testTag("readiness_back_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = theme.ink
-                    )
-                }
-                Spacer(modifier = Modifier.width(6.dp))
-                Column {
-                    Text(
-                        text = "PRE-FLIGHT READINESS CHECK",
-                        color = theme.ink,
-                        fontSize = 15.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
-                    )
-                    Text(
-                        text = "HARDWARE, PERMISSIONS & BATTERY AUDIT",
-                        color = theme.muted,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            }
+    val singlePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        onRefresh()
+    }
 
-            TricolorStripe()
+    val requiredKeys = setOf("FINE_LOCATION", "NOTIFICATIONS", "GPS_HARDWARE")
+    val actionNeededItems = readinessItems.filter { !it.isReady }
+    val requiredNeeded = actionNeededItems.filter { it.key in requiredKeys }
+    val recommendedNeeded = actionNeededItems.filter { it.key !in requiredKeys }
+    val readyItems = readinessItems.filter { it.isReady }
+    val fineReady = readinessItems.firstOrNull { it.key == "FINE_LOCATION" }?.isReady == true
+
+    NocturneScreenScaffoldBackground(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            NocturneScreenTopBar(
+                title = "Pre-flight readiness",
+                onBack = onBack,
+                backTestTag = "readiness_back_button",
+                trailingContent = {
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .size(NocturneTheme.sizes.minTouchTarget)
+                            .testTag("readiness_refresh_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Refresh readiness checks",
+                            tint = colors.accent
+                        )
+                    }
+                }
+            )
 
             LazyColumn(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = nocturneEditorialContentPadding(
+                    horizontal = spacing.screenMargin,
+                    top = 6.dp,
+                    bottom = 28.dp
+                )
             ) {
+                // Honest Readiness Overview
                 item {
-                    PerforatedTicketSlip {
-                        Column {
-                            Text(
-                                text = "CALIBRATION PROTOCOL",
-                                color = theme.muted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Before going to sleep on a bus or train, verify that Android will not silence or terminate the application while the screen is locked.",
-                                color = theme.ink,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp
-                            )
-                        }
+                    val (summaryText, summaryTone) = when {
+                        actionNeededItems.isEmpty() ->
+                            "All permissions & sensors ready for overnight tracking" to NocturneTone.SUCCESS
+                        requiredNeeded.isNotEmpty() ->
+                            "${requiredNeeded.size} required check(s) needed before starting" to NocturneTone.ERROR
+                        else ->
+                            "${recommendedNeeded.size} recommended check(s) for background & exact timing" to NocturneTone.WARNING
+                    }
+                    StatusLine(
+                        text = summaryText,
+                        tone = summaryTone,
+                        testTag = "readiness_summary_status"
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Before sleeping on a bus or train, verify Android can keep GPS awake and sound wake-up alerts on time.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.muted
+                    )
+                    Spacer(modifier = Modifier.height(20.dp))
+                }
+
+                // Group 1: Required Actions
+                if (requiredNeeded.isNotEmpty()) {
+                    item {
+                        SectionHeader(
+                            title = "Required for tracking & alerts",
+                            trailing = "${requiredNeeded.size} needed"
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        NocturneHairlineDivider()
+                    }
+                    items(requiredNeeded, key = { "req_${it.key}" }) { item ->
+                        ReadinessActionNeededRow(
+                            item = item,
+                            priorityLabel = "Required",
+                            fineReady = fineReady,
+                            locationPromptedOnce = locationPromptedOnce,
+                            notifPromptedOnce = notifPromptedOnce,
+                            bgPromptedOnce = bgPromptedOnce,
+                            activity = activity,
+                            onPromptLocation = {
+                                locationPromptedOnce = true
+                                permissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            },
+                            onPromptBackground = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    bgPromptedOnce = true
+                                    singlePermissionLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                                }
+                            },
+                            onPromptNotifications = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notifPromptedOnce = true
+                                    singlePermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            },
+                            onOpenAppSettings = openAppSettings,
+                            onOpenNotificationSettings = {
+                                val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                }
+                                try {
+                                    context.startActivity(notifIntent)
+                                } catch (_: Exception) {
+                                    openAppSettings()
+                                }
+                            },
+                            onOpenExactAlarmSettings = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    val exactIntent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                    }
+                                    try {
+                                        context.startActivity(exactIntent)
+                                    } catch (_: Exception) {
+                                        openAppSettings()
+                                    }
+                                }
+                            },
+                            onOpenLocationSourceSettings = {
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                                } catch (_: Exception) {
+                                    openAppSettings()
+                                }
+                            }
+                        )
+                    }
+                    item { Spacer(modifier = Modifier.height(20.dp)) }
+                }
+
+                // Group 2: Recommended Actions (Background Location & Exact Alarms — zero coercion)
+                if (recommendedNeeded.isNotEmpty()) {
+                    item {
+                        SectionHeader(
+                            title = "Recommended while sleeping",
+                            trailing = "Optional"
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        NocturneHairlineDivider()
+                    }
+                    items(recommendedNeeded, key = { "rec_${it.key}" }) { item ->
+                        ReadinessActionNeededRow(
+                            item = item,
+                            priorityLabel = "Recommended",
+                            fineReady = fineReady,
+                            locationPromptedOnce = locationPromptedOnce,
+                            notifPromptedOnce = notifPromptedOnce,
+                            bgPromptedOnce = bgPromptedOnce,
+                            activity = activity,
+                            onPromptLocation = {},
+                            onPromptBackground = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    bgPromptedOnce = true
+                                    singlePermissionLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                                }
+                            },
+                            onPromptNotifications = {},
+                            onOpenAppSettings = openAppSettings,
+                            onOpenNotificationSettings = {},
+                            onOpenExactAlarmSettings = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    val exactIntent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                    }
+                                    try {
+                                        context.startActivity(exactIntent)
+                                    } catch (_: Exception) {
+                                        openAppSettings()
+                                    }
+                                }
+                            },
+                            onOpenLocationSourceSettings = {}
+                        )
+                    }
+                    item { Spacer(modifier = Modifier.height(20.dp)) }
+                }
+
+                // Group 3: Ready Items (Calm editorial checklist)
+                if (readyItems.isNotEmpty()) {
+                    item {
+                        SectionHeader(
+                            title = "Ready",
+                            trailing = "${readyItems.size} active"
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        NocturneHairlineDivider()
+                    }
+                    items(readyItems, key = { "ok_${it.key}" }) { item ->
+                        ActionRow(
+                            title = item.title,
+                            subtitle = item.explanation,
+                            trailing = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .background(colors.ok, CircleShape)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Ready",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.okText
+                                    )
+                                }
+                            }
+                        )
                     }
                 }
 
-                // Permission audit rows
-                items(readinessItems) { item ->
-                    HardShadowBox(backgroundColor = theme.surface) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = item.title,
-                                    color = theme.ink,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                StatusStamp(
-                                    text = if (item.isReady) "READY" else "ACTION NEEDED",
-                                    icon = if (item.isReady) Icons.Default.CheckCircle else Icons.Default.Warning,
-                                    color = if (item.isReady) theme.okText else theme.warnText,
-                                    bgColor = if (item.isReady) theme.okBg else theme.warnBg
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(6.dp))
-
-                            Text(
-                                text = item.explanation,
-                                color = theme.muted,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp
-                            )
-
-                            if (item.key == "EXACT_ALARM" && !item.isReady && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                TactileButton(
-                                    text = "ALLOW EXACT ALARMS",
-                                    onClick = {
-                                        val exactIntent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-                                            data = Uri.fromParts("package", context.packageName, null)
-                                        }
-                                        val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                            data = Uri.fromParts("package", context.packageName, null)
-                                        }
-                                        try {
-                                            context.startActivity(exactIntent)
-                                        } catch (_: Exception) {
-                                            context.startActivity(fallbackIntent)
-                                        }
-                                    },
-                                    testTag = "request_exact_alarm_button",
-                                    backgroundColor = theme.navy,
-                                    minHeight = 42.dp,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Grant all permissions action
+                // Expandable Sleeping & Battery Tips (collapsed by default)
                 item {
-                    TactileButton(
-                        text = "GRANT / CONFIGURE PERMISSIONS",
-                        onClick = {
-                            val perms = mutableListOf(
-                                Manifest.permission.ACCESS_FINE_LOCATION,
-                                Manifest.permission.ACCESS_COARSE_LOCATION
-                            )
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                perms.add(Manifest.permission.POST_NOTIFICATIONS)
-                            }
-                            permissionLauncher.launch(perms.toTypedArray())
-                        },
-                        icon = Icons.Default.GpsFixed,
-                        testTag = "grant_permissions_button",
-                        backgroundColor = theme.navy,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                // Device Settings Shortcut
-                item {
-                    TactileButton(
-                        text = "OPEN ANDROID SYSTEM SETTINGS",
-                        onClick = {
-                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.fromParts("package", context.packageName, null)
-                            }
-                            context.startActivity(intent)
-                        },
-                        isSecondary = true,
-                        testTag = "open_settings_button",
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                // Sleeping & Battery Advice Card
-                item {
-                    Box(
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(theme.navyDeep, RoundedCornerShape(3.dp))
-                            .border(1.dp, theme.border, RoundedCornerShape(3.dp))
-                            .padding(16.dp)
+                            .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                            .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                            .clickable(role = Role.Button) { showSleepTips = !showSleepTips }
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.BatteryAlert,
-                                    contentDescription = null,
-                                    tint = theme.warn,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "SLEEPING PASSENGER ADVICE",
-                                    color = theme.warn,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            Text(
-                                text = "• Keep your device charging if an outlet is available on your sleeper coach or train.\n" +
-                                        "• In Android Battery settings, set NOCTURNE to 'Unrestricted' so OEM power management does not pause GPS updates.\n" +
-                                        "• Set Alarm volume to high. NOCTURNE triggers an Android Alarm stream ringtone.\n" +
-                                        "• Offline GPS continues to track without mobile data, but satellite signals can degrade in deep tunnels.",
-                                color = Color(0xFFE8EEF4),
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp
-                            )
+                        Text(
+                            text = "Sleeping passenger & battery tips",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.ink
+                        )
+                        Icon(
+                            imageVector = if (showSleepTips) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (showSleepTips) "Hide tips" else "Show tips",
+                            tint = colors.muted
+                        )
+                    }
+                    AnimatedVisibility(visible = showSleepTips) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TipBullet("Keep your phone plugged into a sleeper coach outlet on long overnight routes.")
+                            TipBullet("In Android Battery usage settings, set NOCTURNE to Unrestricted so aggressive OEM battery savers do not pause background GPS.")
+                            TipBullet("Keep Alarm volume turned up — wake alerts play over the Android Alarm audio stream.")
+                            TipBullet("GPS works completely offline without mobile data, though satellite reception can weaken inside metal coaches or tunnels.")
                         }
                     }
+                    NocturneHairlineDivider()
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ReadinessActionNeededRow(
+    item: ReadinessItem,
+    priorityLabel: String,
+    fineReady: Boolean,
+    locationPromptedOnce: Boolean,
+    notifPromptedOnce: Boolean,
+    bgPromptedOnce: Boolean,
+    activity: Activity?,
+    onPromptLocation: () -> Unit,
+    onPromptBackground: () -> Unit,
+    onPromptNotifications: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onOpenExactAlarmSettings: () -> Unit,
+    onOpenLocationSourceSettings: () -> Unit
+) {
+    val colors = NocturneTheme.colors
+    val isRequired = priorityLabel == "Required"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.ink,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(if (isRequired) colors.danger else colors.warn, CircleShape)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = priorityLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (isRequired) colors.dangerText else colors.warnText
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = item.explanation,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.muted
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        when (item.key) {
+            "FINE_LOCATION" -> {
+                val isPermanentlyDenied = locationPromptedOnce &&
+                    activity != null &&
+                    !ActivityCompat.shouldShowRequestPermissionRationale(
+                        activity,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    )
+                Text(
+                    text = if (isPermanentlyDenied) {
+                        "Location access was permanently denied or limited to Approximate. Open Android Settings > Permissions > Location and enable Precise location."
+                    } else {
+                        "Needed to measure remaining distance and speed accurately along your route."
+                    },
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                    color = colors.warnText
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                NocturneButton(
+                    text = if (isPermanentlyDenied) "Open Location settings" else "Allow precise location",
+                    onClick = if (isPermanentlyDenied) onOpenAppSettings else onPromptLocation,
+                    icon = Icons.Default.GpsFixed,
+                    minHeight = 48.dp,
+                    testTag = "request_fine_location_button"
+                )
+            }
+
+            "BG_LOCATION" -> {
+                Text(
+                    text = if (!fineReady) {
+                        "Grant Precise location first. You can keep using NOCTURNE with the screen awake, or choose 'Allow all the time' so tracking continues when locked."
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        "Android opens App Settings for background access — choose Location > Allow all the time if you plan to lock the screen and sleep."
+                    } else {
+                        "Lets tracking continue reliably when the screen locks overnight."
+                    },
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                    color = colors.muted
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                NocturneButton(
+                    text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || bgPromptedOnce) {
+                        "Open Location settings"
+                    } else {
+                        "Allow background location"
+                    },
+                    enabled = fineReady,
+                    isSecondary = true,
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || bgPromptedOnce) {
+                            onOpenAppSettings()
+                        } else {
+                            onPromptBackground()
+                        }
+                    },
+                    icon = Icons.Default.Settings,
+                    minHeight = 48.dp,
+                    testTag = "request_bg_location_button"
+                )
+            }
+
+            "EXACT_ALARM" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    Text(
+                        text = "Without exact alarm permission, snoozes and wake-up alarms fall back to Android's inexact setAndAllowWhileIdle() and may be delayed by battery batching.",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                        color = colors.warnText
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    NocturneButton(
+                        text = "Allow exact alarms in Settings",
+                        isSecondary = true,
+                        onClick = onOpenExactAlarmSettings,
+                        icon = Icons.Default.Alarm,
+                        minHeight = 48.dp,
+                        testTag = "request_exact_alarm_button"
+                    )
+                }
+            }
+
+            "NOTIFICATIONS" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val isNotifDenied = notifPromptedOnce &&
+                        activity != null &&
+                        !ActivityCompat.shouldShowRequestPermissionRationale(
+                            activity,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        )
+                    Text(
+                        text = if (isNotifDenied) {
+                            "Notifications were disabled. Open Notification settings so tracking status and full-screen wake alerts can appear."
+                        } else {
+                            "Required by Android for foreground GPS tracking status and arrival wake alerts."
+                        },
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                        color = colors.warnText
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    NocturneButton(
+                        text = if (isNotifDenied) "Open notification settings" else "Enable notifications",
+                        onClick = if (isNotifDenied) onOpenNotificationSettings else onPromptNotifications,
+                        icon = Icons.Default.Notifications,
+                        minHeight = 48.dp,
+                        testTag = "request_notifications_button"
+                    )
+                }
+            }
+
+            "GPS_HARDWARE" -> {
+                NocturneButton(
+                    text = "Turn on device location",
+                    onClick = onOpenLocationSourceSettings,
+                    icon = Icons.Default.LocationOn,
+                    minHeight = 48.dp,
+                    testTag = "open_location_source_settings_button"
+                )
+            }
+        }
+    }
+    NocturneHairlineDivider()
+}
+
+@Composable
+private fun TipBullet(text: String) {
+    Text(
+        text = "• $text",
+        style = MaterialTheme.typography.bodyMedium,
+        color = NocturneTheme.colors.muted
+    )
 }

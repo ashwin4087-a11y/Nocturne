@@ -2,10 +2,10 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,24 +15,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Alarm
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ConfirmationNumber
-import androidx.compose.material.icons.filled.DirectionsTransit
-import androidx.compose.material.icons.filled.GpsFixed
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,25 +34,28 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.DestinationSuggestion
 import com.example.data.model.JourneyEntity
 import com.example.data.model.JourneyStatus
-import com.example.ui.components.DraftingGridBackground
-import com.example.ui.components.HardShadowBox
+import com.example.data.model.ReadinessItem
+import com.example.ui.components.ActionRow
 import com.example.ui.components.NocturneBrandLogo
-import com.example.ui.components.PerforatedTicketSlip
+import com.example.ui.components.NocturneButton
+import com.example.ui.components.NocturneHairlineDivider
+import com.example.ui.components.NocturneScreenScaffoldBackground
+import com.example.ui.components.NocturneScreenTopBar
+import com.example.ui.components.NocturneSurfaceCard
+import com.example.ui.components.NocturneTone
+import com.example.ui.components.SectionHeader
 import com.example.ui.components.SmartTicketImportSheet
-import com.example.ui.components.StatusStamp
-import com.example.ui.components.TactileButton
-import com.example.ui.components.TricolorStripe
+import com.example.ui.components.StatusLine
+import com.example.ui.components.nocturneEditorialContentPadding
+import com.example.ui.theme.NocturneNumericTypography
 import com.example.ui.theme.NocturneTheme
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -75,6 +70,11 @@ fun HomeScreen(
     onNavigateToReadiness: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onEndJourney: () -> Unit,
+    readinessItems: List<ReadinessItem> = emptyList(),
+    isTrackingRunning: Boolean = false,
+    hasLocationPermission: Boolean = true,
+    isExactAlarmPermitted: Boolean = true,
+    defaultBufferMinutes: Int = com.example.data.repository.UserSettingsRepository.DEFAULT_WAKE_UP_BUFFER_MINUTES,
     onConfirmImportedTicket: ((
         destinationName: String,
         destinationLat: Double,
@@ -87,230 +87,178 @@ fun HomeScreen(
     ) -> Unit)? = null,
     onLookupTicketDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
     initialSharedTicketText: String? = null,
+    initialSharedTicketUri: android.net.Uri? = null,
+    initialSharedTicketMime: String? = null,
     onSharedTicketConsumed: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val theme = NocturneTheme.colors
+    val colors = NocturneTheme.colors
+    val spacing = NocturneTheme.spacing
     var showTicketSheet by remember { mutableStateOf(false) }
+    val pendingReadinessCount = readinessItems.count { !it.isReady && !it.isOptional }
 
-    LaunchedEffect(initialSharedTicketText) {
-        if (!initialSharedTicketText.isNullOrBlank()) {
+    LaunchedEffect(initialSharedTicketText, initialSharedTicketUri) {
+        if (!initialSharedTicketText.isNullOrBlank() || initialSharedTicketUri != null) {
             showTicketSheet = true
         }
     }
 
-    DraftingGridBackground(modifier = modifier) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(theme.surface)
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+    NocturneScreenScaffoldBackground(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            NocturneScreenTopBar(
+                title = "Nocturne",
+                leadingContent = {
                     NocturneBrandLogo(
-                        size = 36.dp,
-                        onDarkSurface = theme.surface.luminance() < 0.5f,
+                        size = NocturneTheme.sizes.topBarLogoSize,
+                        onDarkSurface = colors.isDark,
+                        hasBackgroundPadding = false,
                         contentDescription = "NOCTURNE Official Logo"
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = "NOCTURNE",
-                            color = theme.ink,
-                            fontSize = 18.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 2.sp
-                        )
-                        Text(
-                            text = "TRANSIT CALIBRATION & ALARM",
-                            color = theme.muted,
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace,
-                            letterSpacing = 0.5.sp
-                        )
-                    }
-                }
-
-                Row {
+                },
+                trailingContent = {
                     IconButton(
                         onClick = onNavigateToReadiness,
-                        modifier = Modifier.testTag("readiness_check_button")
+                        modifier = Modifier
+                            .size(NocturneTheme.sizes.minTouchTarget)
+                            .testTag("readiness_check_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = "Readiness Checklist",
-                            tint = theme.navy
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = "Pre-Flight Readiness Checklist",
+                                tint = colors.ink,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            if (pendingReadinessCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(8.dp)
+                                        .background(colors.warn, CircleShape)
+                                        .border(1.5.dp, colors.bg, CircleShape)
+                                )
+                            }
+                        }
                     }
                     IconButton(
                         onClick = onNavigateToSettings,
-                        modifier = Modifier.testTag("settings_button")
+                        modifier = Modifier
+                            .size(NocturneTheme.sizes.minTouchTarget)
+                            .testTag("settings_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Settings,
                             contentDescription = "Settings",
-                            tint = theme.navy
+                            tint = colors.muted,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
-            }
-
-            // Signature Tricolor Stripe
-            TricolorStripe()
+            )
 
             LazyColumn(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = nocturneEditorialContentPadding(
+                    horizontal = spacing.screenMargin,
+                    top = 6.dp,
+                    bottom = 24.dp
+                )
             ) {
-                // Active Journey Banner if tracking is currently active
+                // Conditional Pre-Flight Readiness Notice (appears only when setup actions remain)
+                if (pendingReadinessCount > 0) {
+                    item {
+                        val checkText = if (pendingReadinessCount == 1) {
+                            "1 check needed before sleeping"
+                        } else {
+                            "$pendingReadinessCount checks needed · GPS & alarm setup"
+                        }
+                        StatusLine(
+                            text = checkText,
+                            tone = NocturneTone.WARNING,
+                            actionLabel = "Review →",
+                            onActionClick = onNavigateToReadiness,
+                            testTag = "home_readiness_banner"
+                        )
+                        Spacer(modifier = Modifier.height(18.dp))
+                    }
+                } else {
+                    item {
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+                }
+
+                // Active Journey Focal Block (only when a journey is actively running)
                 if (activeJourney != null && activeJourney.status == JourneyStatus.ACTIVE) {
                     item {
-                        ActiveJourneyTicketCard(
+                        ActiveJourneySummaryPanel(
                             journey = activeJourney,
+                            isTrackingRunning = isTrackingRunning,
+                            hasLocationPermission = hasLocationPermission,
+                            isExactAlarmPermitted = isExactAlarmPermitted,
                             onOpenDashboard = onNavigateToActive,
                             onEndJourney = onEndJourney
                         )
+                        Spacer(modifier = Modifier.height(22.dp))
                     }
                 }
 
-                // Primary Action: Plan new journey
+                // Asymmetric Editorial Hero Block
                 item {
-                    HardShadowBox(
-                        backgroundColor = theme.surface,
-                        borderColor = theme.navyDeep
-                    ) {
-                        Column(modifier = Modifier.padding(18.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "TRANSIT MISSION",
-                                    color = theme.muted,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.sp
-                                )
-                                StatusStamp(
-                                    text = "OFFLINE READY",
-                                    icon = Icons.Default.CheckCircle,
-                                    color = theme.okText,
-                                    bgColor = theme.okBg
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            Text(
-                                text = "Adaptive Destination Alarm",
-                                color = theme.ink,
-                                fontSize = 19.sp,
-                                fontFamily = FontFamily.SansSerif,
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            Spacer(modifier = Modifier.height(4.dp))
-
-                            Text(
-                                text = "Track speed & remaining distance on long intercity trips. Wake up based on real estimated travel time, not a fragile static clock.",
-                                color = theme.muted,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp
-                            )
-
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            TactileButton(
-                                text = "Set Destination & Buffer",
-                                onClick = onNavigateToPlan,
-                                icon = Icons.Default.PlayArrow,
-                                testTag = "plan_journey_button",
-                                backgroundColor = theme.navy,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
-                }
-
-                // Readiness summary slip
-                item {
-                    PerforatedTicketSlip {
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Default.Shield,
-                                        contentDescription = null,
-                                        tint = theme.navy,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "PRE-FLIGHT READINESS",
-                                        color = theme.ink,
-                                        fontSize = 13.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Text(
-                                    text = "CHECK >",
-                                    color = theme.navy,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.clickable { onNavigateToReadiness() }
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(8.dp))
-
-                            Text(
-                                text = "Inspect GPS, background location, exact-alarm permissions, and battery optimization before sleeping on board.",
-                                color = theme.muted,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp
-                            )
-                        }
-                    }
-                }
-
-                // Journey History
-                item {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.History,
-                            contentDescription = null,
-                            tint = theme.muted,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "JOURNEY LOGBOOK (${journeyHistory.size})",
-                            color = theme.muted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
+                            text = "OVERNIGHT BUS & RAIL COMPANION",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.muted
                         )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Sleep on board. Wake before your stop.",
+                            style = MaterialTheme.typography.displayLarge,
+                            color = colors.ink
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Someone ought to know when you get there.",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colors.muted
+                        )
+
+                        Spacer(modifier = Modifier.height(20.dp))
+
+                        NocturneButton(
+                            text = "Plan a journey",
+                            onClick = onNavigateToPlan,
+                            icon = Icons.AutoMirrored.Filled.ArrowForward,
+                            testTag = "plan_journey_button",
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (onConfirmImportedTicket != null) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            NocturneButton(
+                                text = "Import ticket (PDF, SMS, photo)",
+                                onClick = { showTicketSheet = true },
+                                isSecondary = true,
+                                icon = Icons.Default.Add,
+                                minHeight = 48.dp,
+                                testTag = "home_ticket_fab",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
+                }
+
+                // Recent Journeys Section (elevated presence with clean hairline rows)
+                item {
+                    Spacer(modifier = Modifier.height(26.dp))
+                    SectionHeader(
+                        title = "Recent journeys",
+                        trailing = "${journeyHistory.size} logged locally",
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                    NocturneHairlineDivider()
                 }
 
                 if (journeyHistory.isEmpty()) {
@@ -318,61 +266,33 @@ fun HomeScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(theme.surface, RoundedCornerShape(3.dp))
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center
+                                .padding(vertical = 24.dp)
                         ) {
                             Text(
-                                text = "No past trips recorded. Start a journey to log telemetry and arrival alarms locally.",
-                                color = theme.muted,
-                                fontSize = 13.sp,
-                                fontFamily = FontFamily.Monospace
+                                text = "No past trips recorded yet. Start a journey to keep arrival logs and wake-up alarms strictly on this device.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.muted
                             )
                         }
+                        NocturneHairlineDivider()
                     }
                 } else {
-                    items(journeyHistory.take(5)) { trip ->
-                        PastJourneyItem(journey = trip)
+                    val displayedTrips = journeyHistory.take(8)
+                    itemsIndexed(displayedTrips, key = { _, item -> item.id }) { _, trip ->
+                        RecentJourneyRow(journey = trip)
                     }
                 }
-            }
-        }
-
-        // Floating '+' Smart Ticket Import Action Button
-        FloatingActionButton(
-            onClick = { showTicketSheet = true },
-            containerColor = theme.warn,
-            contentColor = theme.navyDeep,
-            shape = RoundedCornerShape(8.dp),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(20.dp)
-                .testTag("home_ticket_fab")
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = "Smart Ticket Import",
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "IMPORT TICKET",
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp
-                )
             }
         }
 
         if (showTicketSheet && onConfirmImportedTicket != null) {
             SmartTicketImportSheet(
                 activeJourney = activeJourney,
+                defaultBufferMinutes = defaultBufferMinutes,
                 onLookupDestination = onLookupTicketDestination,
                 initialSharedText = initialSharedTicketText,
+                initialSharedUri = initialSharedTicketUri,
+                initialSharedMime = initialSharedTicketMime,
                 onDismiss = {
                     showTicketSheet = false
                     onSharedTicketConsumed()
@@ -386,153 +306,160 @@ fun HomeScreen(
         }
     }
 }
-}
 
 @Composable
-private fun ActiveJourneyTicketCard(
+private fun ActiveJourneySummaryPanel(
     journey: JourneyEntity,
+    isTrackingRunning: Boolean,
+    hasLocationPermission: Boolean,
+    isExactAlarmPermitted: Boolean,
     onOpenDashboard: () -> Unit,
     onEndJourney: () -> Unit
 ) {
-    val theme = NocturneTheme.colors
-    HardShadowBox(
-        backgroundColor = theme.navyDeep,
-        borderColor = theme.warn,
-        offsetDp = 5.dp
+    val colors = NocturneTheme.colors
+
+    val trackingStatusText = when {
+        !hasLocationPermission -> "Permission missing"
+        !isTrackingRunning -> "Tracking paused"
+        journey.gpsStale -> "GPS signal delayed"
+        else -> "Live tracking"
+    }
+    val trackingTone = when {
+        !hasLocationPermission || !isTrackingRunning -> NocturneTone.ERROR
+        journey.gpsStale -> NocturneTone.WARNING
+        else -> NocturneTone.SUCCESS
+    }
+
+    val alarmStatusText = when {
+        journey.snoozeTriggerAtMs > 0L -> if (isExactAlarmPermitted) "Snoozed" else "Snoozed · inexact"
+        journey.alarmTriggered -> "Alarm fired"
+        journey.targetScheduledAlarmMs > 0L -> if (isExactAlarmPermitted) "Alarm armed" else "Alarm inexact"
+        else -> "Alarm pending"
+    }
+
+    NocturneSurfaceCard(
+        containerColor = colors.surface,
+        borderColor = colors.border,
+        cornerRadius = NocturneTheme.radius.lg,
+        contentPadding = PaddingValues(18.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                StatusStamp(
-                    text = "ACTIVE TRACKING",
-                    icon = Icons.Default.GpsFixed,
-                    color = theme.okText,
-                    bgColor = theme.okBg
+        StatusLine(
+            text = "$trackingStatusText · $alarmStatusText",
+            tone = trackingTone,
+            tintedBackground = false
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = journey.destinationName,
+            style = MaterialTheme.typography.headlineMedium,
+            color = colors.ink,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Column {
+                Text(
+                    text = "ETA estimate",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.muted
                 )
-                StatusStamp(
-                    text = "ALARM ARMED",
-                    icon = Icons.Default.Alarm,
-                    color = theme.warnText,
-                    bgColor = theme.warnBg
+                Text(
+                    text = if (journey.etaMinutesPoint > 0) {
+                        "~${journey.etaMinutesPoint} min (${journey.etaMinutesLower}–${journey.etaMinutesUpper}m)"
+                    } else {
+                        "Estimating arrival"
+                    },
+                    style = NocturneNumericTypography.metricValue,
+                    color = colors.ink
                 )
             }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = "Wake buffer",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.muted
+                )
+                Text(
+                    text = "${journey.wakeUpBufferMinutes}m prior",
+                    style = NocturneNumericTypography.metricCaption.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = colors.warnText
+                )
+            }
+        }
 
-            Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
-            Text(
-                text = journey.destinationName.uppercase(),
-                color = Color.White,
-                fontSize = 20.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            NocturneButton(
+                text = "Live map",
+                onClick = onOpenDashboard,
+                icon = Icons.AutoMirrored.Filled.ArrowForward,
+                minHeight = 48.dp,
+                testTag = "open_dashboard_button",
+                modifier = Modifier.weight(1f)
             )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text(
-                        text = "ETA ESTIMATE",
-                        color = Color(0xFF9DB0C4),
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text(
-                        text = "~${journey.etaMinutesPoint} min (${journey.etaMinutesLower}-${journey.etaMinutesUpper}m)",
-                        color = theme.warn,
-                        fontSize = 15.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = "WAKE BUFFER",
-                        color = Color(0xFF9DB0C4),
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text(
-                        text = "${journey.wakeUpBufferMinutes} min prior",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Row(modifier = Modifier.fillMaxWidth()) {
-                TactileButton(
-                    text = "Live Dashboard",
-                    onClick = onOpenDashboard,
-                    testTag = "open_dashboard_button",
-                    backgroundColor = theme.warn,
-                    textColor = theme.navyDeep,
-                    icon = Icons.AutoMirrored.Filled.ArrowForward,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                TactileButton(
-                    text = "End",
-                    onClick = onEndJourney,
-                    testTag = "home_end_journey_button",
-                    isDanger = true,
-                    modifier = Modifier.width(90.dp)
-                )
-            }
+            NocturneButton(
+                text = "End",
+                onClick = onEndJourney,
+                isSoftDanger = true,
+                minHeight = 48.dp,
+                testTag = "home_end_journey_button",
+                modifier = Modifier.width(92.dp)
+            )
         }
     }
 }
 
 @Composable
-private fun PastJourneyItem(journey: JourneyEntity) {
-    val theme = NocturneTheme.colors
-    val dateStr = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
-        .format(Date(journey.startTimestamp))
+private fun RecentJourneyRow(journey: JourneyEntity) {
+    val colors = NocturneTheme.colors
+    val dateStr = remember(journey.startTimestamp) {
+        SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(journey.startTimestamp))
+    }
+    val modeLabel = when (journey.transportMode.uppercase()) {
+        "TRAIN" -> "Rail corridor"
+        "CAR" -> "Road"
+        else -> if (journey.routeDistanceSource == "MAPPED_ROUTE") "OSRM road" else "Bus"
+    }
+    val isCompleted = journey.status == JourneyStatus.COMPLETED
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(theme.surface, RoundedCornerShape(2.dp))
-            .border(1.dp, theme.border, RoundedCornerShape(2.dp))
-            .padding(14.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Text(
-                    text = journey.destinationName,
-                    color = theme.ink,
-                    fontSize = 14.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+    ActionRow(
+        title = journey.destinationName,
+        subtitle = "$dateStr · $modeLabel · ${journey.wakeUpBufferMinutes}m buffer",
+        trailing = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(
+                            color = if (isCompleted) colors.ok else colors.muted.copy(alpha = 0.65f),
+                            shape = CircleShape
+                        )
                 )
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = dateStr,
-                    color = theme.muted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
+                    text = if (isCompleted) "Completed" else "Ended early",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = if (isCompleted) FontWeight.SemiBold else FontWeight.Medium
+                    ),
+                    color = if (isCompleted) colors.okText else colors.muted
                 )
             }
-            StatusStamp(
-                text = journey.status.name,
-                icon = if (journey.status == JourneyStatus.COMPLETED) Icons.Default.CheckCircle else Icons.Default.Warning,
-                color = if (journey.status == JourneyStatus.COMPLETED) theme.okText else theme.muted,
-                bgColor = if (journey.status == JourneyStatus.COMPLETED) theme.okBg else theme.bg
-            )
         }
-    }
+    )
 }

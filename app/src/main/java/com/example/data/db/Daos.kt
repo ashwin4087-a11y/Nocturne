@@ -75,6 +75,9 @@ interface ObservationDao {
     @Query("SELECT * FROM observations WHERE journeyId = :journeyId ORDER BY timestamp DESC LIMIT 30")
     suspend fun getRecentObservations(journeyId: Long): List<ObservationEntity>
 
+    @Query("SELECT * FROM observations WHERE journeyId = :journeyId ORDER BY timestamp DESC LIMIT 10")
+    fun observeRecentObservations(journeyId: Long): Flow<List<ObservationEntity>>
+
     @Query("DELETE FROM observations WHERE journeyId = :journeyId")
     suspend fun deleteObservationsForJourney(journeyId: Long)
 

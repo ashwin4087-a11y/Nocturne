@@ -125,6 +125,9 @@ class NocturneTrackingService : Service() {
 
         private val _isTrackingActive = MutableStateFlow(false)
         val isTrackingActive = _isTrackingActive.asStateFlow()
+
+        private val _latestHardwareBearingFlow = MutableStateFlow<Pair<Long, Float>?>(null)
+        val latestHardwareBearingFlow = _latestHardwareBearingFlow.asStateFlow()
     }
 
     override fun onCreate() {
@@ -306,6 +309,7 @@ class NocturneTrackingService : Service() {
     private fun stopTracking(cancelActiveRoomJourney: Boolean = true) {
         val trackedId = currentJourneyId
         _isTrackingActive.value = false
+        _latestHardwareBearingFlow.value = null
         currentJourneyId = -1L
         lastProfileSwitchElapsedRealtime = 0L
         lastNotificationSignature = null
@@ -514,6 +518,11 @@ class NocturneTrackingService : Service() {
                             val u = event.update
                             val accuracy = u.accuracyMeters ?: return@collect
                             hasReceivedRealFix = true
+                            val rawBearing = u.bearingDegrees
+                            if (rawBearing != null && !rawBearing.isNaN() && !rawBearing.isInfinite()) {
+                                val normalized = ((rawBearing % 360f) + 360f) % 360f
+                                _latestHardwareBearingFlow.value = u.timestampMs to normalized
+                            }
                             val measuredSpeedKmh = if (u.speedMetersPerSecond != null) {
                                 u.speedMetersPerSecond * 3.6
                             } else {
@@ -902,13 +911,14 @@ class NocturneTrackingService : Service() {
             ?: (if (!geometryAssessment.isUsable) RouteDeviationState.UNAVAILABLE_GEOMETRY.name else RouteDeviationState.NORMAL.name)
         val crossTrackKm = eval?.crossTrackDistanceKm ?: distanceAssessment.crossTrackKm
 
-        // Preserve any concurrent snooze trigger persisted while telemetry ran unless alarm just fired
+        // Preserve any concurrent active snooze trigger without re-injecting stale pre-dismissal snapshots
         val latestSnoozeMs = if (alarmDecision.shouldTriggerNow && !journey.alarmTriggered) {
             0L
-        } else {
+        } else if (NocturneAlarmManager.isSnoozePending) {
             val dbSnooze = db.journeyDao().getJourneyById(journey.id)?.snoozeTriggerAtMs ?: 0L
-            val memSnooze = if (NocturneAlarmManager.isSnoozePending) NocturneAlarmManager.lastScheduledTriggerAtMs else 0L
-            maxOf(journey.snoozeTriggerAtMs, dbSnooze, memSnooze)
+            maxOf(dbSnooze, NocturneAlarmManager.lastSnoozeTriggerAtMs)
+        } else {
+            db.journeyDao().getJourneyById(journey.id)?.snoozeTriggerAtMs ?: 0L
         }
 
         // 6. Persist Updated Journey State Durably in Room (clearing gpsStale on recovery)

@@ -35,6 +35,8 @@ import com.example.location.FallbackLocationProvider
 import com.example.location.FusedLocationProvider
 import com.example.location.LocationProvider
 import com.example.location.LocationProviderSource
+import com.example.map.LiveMapGeometry
+import com.example.map.ResolvedVehicleHeading
 import com.example.service.NocturneAlarmManager
 import com.example.service.NocturneTrackingService
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -95,10 +97,49 @@ class NocturneViewModel(
             }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeJourneyObservations: StateFlow<List<com.example.data.model.ObservationEntity>> = activeJourney
+        .flatMapLatest { journey ->
+            if (journey != null) {
+                journeyRepo.observeRecentObservations(journey.id)
+            } else {
+                flowOf(emptyList())
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeVehicleHeading: StateFlow<ResolvedVehicleHeading> =
+        combine(
+            activeJourney,
+            activeJourneyObservations,
+            NocturneTrackingService.latestHardwareBearingFlow
+        ) { journey, observations, hardwareBearing ->
+            if (journey == null) {
+                ResolvedVehicleHeading(null, isReliable = false, source = com.example.map.HeadingSource.NONE)
+            } else {
+                val hasKnownFix = journey.lastKnownLat != null && journey.lastKnownLon != null && journey.lastFixTimestamp > 0L
+                val hasFreshGps = hasKnownFix && !journey.gpsStale
+                LiveMapGeometry.resolveVehicleHeading(
+                    hasFreshGps = hasFreshGps,
+                    isStationary = journey.isVehicleStationary,
+                    speedKmh = journey.lastKnownSpeedKmh,
+                    accuracyMeters = journey.lastKnownAccuracyMeters,
+                    lastFixTimestampMs = journey.lastFixTimestamp,
+                    hardwareBearing = hardwareBearing,
+                    recentObservations = observations
+                )
+            }
+        }.stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            ResolvedVehicleHeading(null, isReliable = false, source = com.example.map.HeadingSource.NONE)
+        )
+
     val journeyHistory: StateFlow<List<JourneyEntity>> = journeyRepo.allJourneysFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val themePreference: StateFlow<ThemePreference> = settingsRepo.themeFlow
+    val defaultBufferMinutes: StateFlow<Int> = settingsRepo.defaultBufferFlow
     val currentScenario: StateFlow<SimulationScenario> = NocturneTrackingService.currentScenarioFlow
 
     private val _readinessState = MutableStateFlow<List<ReadinessItem>>(emptyList())

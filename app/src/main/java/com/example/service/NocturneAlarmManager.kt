@@ -71,6 +71,10 @@ object NocturneAlarmManager {
         private set
 
     @Volatile
+    var lastSnoozeTriggerAtMs: Long = 0L
+        private set
+
+    @Volatile
     var isSnoozePending: Boolean = false
         private set
 
@@ -240,8 +244,10 @@ object NocturneAlarmManager {
                 lastScheduledTriggerAtMs = triggerAtMillis
                 if (isSnooze) {
                     isSnoozePending = true
+                    lastSnoozeTriggerAtMs = triggerAtMillis
                 } else if (!isSnoozePending) {
                     isSnoozePending = false
+                    lastSnoozeTriggerAtMs = 0L
                 }
                 return AlarmScheduleStatus.EXACT
             } catch (e: SecurityException) {
@@ -270,8 +276,10 @@ object NocturneAlarmManager {
             lastScheduledTriggerAtMs = triggerAtMillis
             if (isSnooze) {
                 isSnoozePending = true
+                lastSnoozeTriggerAtMs = triggerAtMillis
             } else if (!isSnoozePending) {
                 isSnoozePending = false
+                lastSnoozeTriggerAtMs = 0L
             }
             AlarmScheduleStatus.INEXACT_FALLBACK
         } catch (e: Exception) {
@@ -286,6 +294,7 @@ object NocturneAlarmManager {
         val appCtx = normalizeContext(context)
         cancelPendingAlarmIntentsLocked(appCtx)
         lastScheduledTriggerAtMs = 0L
+        lastSnoozeTriggerAtMs = 0L
         isSnoozePending = false
         persistSnoozeTriggerAsync(appCtx, 0L)
         stopSoundAndVibrationLocked(appCtx)
@@ -300,6 +309,7 @@ object NocturneAlarmManager {
         val appCtx = normalizeContext(context)
         cancelPendingAlarmIntentsLocked(appCtx)
         lastScheduledTriggerAtMs = 0L
+        lastSnoozeTriggerAtMs = 0L
         isSnoozePending = false
         persistSnoozeTriggerAsync(appCtx, 0L)
         stopSoundAndVibrationLocked(appCtx)
@@ -329,6 +339,7 @@ object NocturneAlarmManager {
         // Clear any pending main or snooze broadcasts and Room snooze timestamp so they cannot fire redundantly
         cancelPendingAlarmIntentsLocked(appCtx)
         lastScheduledTriggerAtMs = 0L
+        lastSnoozeTriggerAtMs = 0L
         isSnoozePending = false
         persistSnoozeTriggerAsync(appCtx, 0L)
         _isAlarmRinging.value = true

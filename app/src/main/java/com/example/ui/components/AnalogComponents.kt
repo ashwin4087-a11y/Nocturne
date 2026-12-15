@@ -12,18 +12,28 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GpsFixed
@@ -31,6 +41,7 @@ import androidx.compose.material.icons.filled.GpsNotFixed
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -49,10 +60,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -130,7 +143,114 @@ fun HardShadowBox(
 }
 
 /**
- * Tactile Push Button with mechanical hard shadow and click displacement.
+ * Consistent edge-to-edge top bar respecting status bar and horizontal display cutouts
+ * while extending the header background cleanly behind system UI.
+ */
+@Composable
+fun NocturneTopHeaderBar(
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
+    backTestTag: String = "header_back_button",
+    leadingContent: (@Composable () -> Unit)? = null,
+    trailingContent: (@Composable () -> Unit)? = null
+) {
+    val theme = NocturneTheme.colors
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(theme.surface)
+                .windowInsetsPadding(
+                    WindowInsets.statusBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
+                .padding(
+                    start = if (onBack != null) 8.dp else 20.dp,
+                    end = 12.dp,
+                    top = 10.dp,
+                    bottom = 10.dp
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                if (onBack != null) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag(backTestTag)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Navigate back",
+                            tint = theme.ink
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                if (leadingContent != null) {
+                    leadingContent()
+                    Spacer(modifier = Modifier.width(12.dp))
+                }
+                Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Text(
+                        text = title,
+                        color = theme.ink,
+                        fontSize = 16.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitle,
+                        color = theme.muted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (trailingContent != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                trailingContent()
+            }
+        }
+        TricolorStripe()
+    }
+}
+
+/**
+ * Computes consistent edge-to-edge LazyColumn contentPadding accounting for Android
+ * navigation/gesture bars plus optional extra clearance (e.g., for floating action buttons).
+ */
+@Composable
+fun nocturneContentPadding(
+    horizontal: Dp = 16.dp,
+    top: Dp = 14.dp,
+    bottom: Dp = 20.dp,
+    extraBottom: Dp = 0.dp
+): PaddingValues {
+    val navInsets = WindowInsets.navigationBars.asPaddingValues()
+    return PaddingValues(
+        start = horizontal,
+        top = top,
+        end = horizontal,
+        bottom = bottom + navInsets.calculateBottomPadding() + extraBottom
+    )
+}
+
+/**
+ * Tactile Push Button with mechanical hard shadow, minimum 48dp accessibility touch target,
+ * and clear disabled/pressed feedback.
  */
 @Composable
 fun TactileButton(
@@ -142,32 +262,39 @@ fun TactileButton(
     textColor: Color = NocturneTheme.colors.surface,
     isDanger: Boolean = false,
     isSecondary: Boolean = false,
+    enabled: Boolean = true,
     icon: ImageVector? = null,
     minHeight: Dp = 48.dp
 ) {
     val theme = NocturneTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
+    val effectiveMinHeight = if (minHeight < 48.dp) 48.dp else minHeight
 
     val actualBg = when {
+        !enabled -> theme.border
         isDanger -> theme.danger
         isSecondary -> theme.surface
         else -> backgroundColor
     }
 
     val actualText = when {
+        !enabled -> theme.muted
         isDanger -> theme.surface
         isSecondary -> theme.ink
         else -> textColor
     }
 
-    val shadowOffset = if (isPressed) 1.5.dp else 3.5.dp
-    val faceOffset = if (isPressed) 2.dp else 0.dp
+    val shadowOffset = if (!enabled) 1.dp else if (isPressed) 1.5.dp else 3.5.dp
+    val faceOffset = if (!enabled) 0.dp else if (isPressed) 2.dp else 0.dp
 
     Box(
         modifier = modifier
             .testTag(testTag)
+            .heightIn(min = effectiveMinHeight)
             .clickable(
+                enabled = enabled,
+                role = Role.Button,
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick
@@ -180,7 +307,11 @@ fun TactileButton(
                 .matchParentSize()
                 .offset(x = shadowOffset, y = shadowOffset)
                 .background(
-                    if (isDanger) theme.hatch else theme.shadowInk,
+                    when {
+                        !enabled -> theme.border
+                        isDanger -> theme.hatch
+                        else -> theme.shadowInk
+                    },
                     RoundedCornerShape(3.dp)
                 )
         )
@@ -188,12 +319,16 @@ fun TactileButton(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(minHeight)
+                .heightIn(min = effectiveMinHeight)
                 .offset(x = faceOffset, y = faceOffset)
                 .background(actualBg, RoundedCornerShape(3.dp))
                 .border(
                     1.5.dp,
-                    if (isSecondary) theme.border else theme.navyDeep,
+                    when {
+                        !enabled -> theme.border
+                        isSecondary -> theme.border
+                        else -> theme.navyDeep
+                    },
                     RoundedCornerShape(3.dp)
                 ),
             contentAlignment = Alignment.Center
@@ -201,7 +336,7 @@ fun TactileButton(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(horizontal = 16.dp)
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 if (icon != null) {
                     Icon(
@@ -218,7 +353,9 @@ fun TactileButton(
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
+                    letterSpacing = 1.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -536,7 +673,7 @@ fun DualNeedleGauge(
             Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = "CURRENT ($currentMinutes M)",
-                color = theme.ink,
+                color = Color(0xFFE8EEF4),
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
@@ -552,7 +689,7 @@ fun DualNeedleGauge(
             Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = "UPPER WINDOW ($upperMinutes M)",
-                color = theme.warnText,
+                color = Color(0xFFF4B942),
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
@@ -743,6 +880,7 @@ fun NocturneBrandLogo(
     androidx.compose.foundation.Image(
         painter = androidx.compose.ui.res.painterResource(id = resId),
         contentDescription = contentDescription,
+        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
         modifier = modifier
             .size(size)
             .testTag("nocturne_brand_logo")

@@ -45,7 +45,7 @@ data class JourneyEntity(
     val destinationName: String,
     val destinationLat: Double,
     val destinationLon: Double,
-    val wakeUpBufferMinutes: Int = 30,
+    val wakeUpBufferMinutes: Int = 15,
     val status: JourneyStatus = JourneyStatus.IDLE,
     val startTimestamp: Long = System.currentTimeMillis(),
     val completedTimestamp: Long? = null,

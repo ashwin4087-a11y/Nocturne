@@ -28,6 +28,10 @@ class JourneyRepository(
     val activeJourneyFlow: Flow<JourneyEntity?> = journeyDao.getActiveJourneyFlow()
     val allJourneysFlow: Flow<List<JourneyEntity>> = journeyDao.getAllJourneysFlow()
 
+    fun observeRecentObservations(journeyId: Long): Flow<List<ObservationEntity>> {
+        return observationDao.observeRecentObservations(journeyId)
+    }
+
     suspend fun getActiveJourneyDirect(): JourneyEntity? {
         return journeyDao.getActiveJourneyDirect()
     }
@@ -244,11 +248,19 @@ class JourneyRepository(
 }
 
 class UserSettingsRepository(context: Context) {
+    companion object {
+        const val DEFAULT_WAKE_UP_BUFFER_MINUTES = 15
+        val SUPPORTED_WAKE_UP_BUFFERS = listOf(15, 20, 30, 45, 60)
+    }
+
     private val prefs: SharedPreferences =
         context.getSharedPreferences("nocturne_settings", Context.MODE_PRIVATE)
 
     private val _themeFlow = MutableStateFlow(getThemePreference())
     val themeFlow = _themeFlow.asStateFlow()
+
+    private val _defaultBufferFlow = MutableStateFlow(getDefaultBufferMinutes())
+    val defaultBufferFlow = _defaultBufferFlow.asStateFlow()
 
     fun getThemePreference(): ThemePreference {
         val name = prefs.getString("theme_mode", ThemePreference.SYSTEM.name)
@@ -265,11 +277,14 @@ class UserSettingsRepository(context: Context) {
     }
 
     fun getDefaultBufferMinutes(): Int {
-        return prefs.getInt("default_buffer_minutes", 30)
+        val stored = prefs.getInt("default_buffer_minutes", DEFAULT_WAKE_UP_BUFFER_MINUTES)
+        return if (stored in SUPPORTED_WAKE_UP_BUFFERS) stored else DEFAULT_WAKE_UP_BUFFER_MINUTES
     }
 
     fun setDefaultBufferMinutes(minutes: Int) {
-        prefs.edit().putInt("default_buffer_minutes", minutes).apply()
+        val normalized = if (minutes in SUPPORTED_WAKE_UP_BUFFERS) minutes else DEFAULT_WAKE_UP_BUFFER_MINUTES
+        prefs.edit().putInt("default_buffer_minutes", normalized).apply()
+        _defaultBufferFlow.value = normalized
     }
 
     fun isReduceMotionEnabled(): Boolean {

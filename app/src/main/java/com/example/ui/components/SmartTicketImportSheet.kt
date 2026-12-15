@@ -4,7 +4,7 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,34 +15,35 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.DirectionsBus
-import androidx.compose.material.icons.filled.DirectionsCar
-import androidx.compose.material.icons.filled.DirectionsTransit
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,12 +55,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.DestinationSuggestion
@@ -67,8 +71,10 @@ import com.example.data.model.ExtractedTicket
 import com.example.data.model.JourneyEntity
 import com.example.data.repository.RoutingRepository
 import com.example.data.ticket.TicketImportManager
+import com.example.data.ticket.TicketImportResult
 import com.example.engine.GeoMath
 import com.example.engine.TicketParser
+import com.example.ui.theme.NocturneNumericTypography
 import com.example.ui.theme.NocturneTheme
 import kotlinx.coroutines.launch
 
@@ -87,32 +93,38 @@ fun SmartTicketImportSheet(
         scheduledArrivalMs: Long?,
         originName: String?
     ) -> Unit,
+    defaultBufferMinutes: Int = com.example.data.repository.UserSettingsRepository.DEFAULT_WAKE_UP_BUFFER_MINUTES,
     onLookupDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
-    initialSharedText: String? = null
+    initialSharedText: String? = null,
+    initialSharedUri: Uri? = null,
+    initialSharedMime: String? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val theme = NocturneTheme.colors
+    val colors = NocturneTheme.colors
     val clipboardManager = LocalClipboardManager.current
 
     var isProcessing by remember { mutableStateOf(false) }
+    var importErrorMessage by remember { mutableStateOf<String?>(null) }
     var extractedTicket by remember { mutableStateOf<ExtractedTicket?>(null) }
     var rawInputText by remember { mutableStateOf(initialSharedText ?: "") }
     var showOverwriteDialog by remember { mutableStateOf(false) }
 
-    // Editable Form Fields
+    // Editable Draft Review Fields — kept distinct from confirmed journey state until explicit confirmation
     var editedDestination by remember { mutableStateOf("") }
     var editedOrigin by remember { mutableStateOf("") }
     var editedMode by remember { mutableStateOf("BUS") }
     var editedPnr by remember { mutableStateOf("") }
     var editedScheduledTime by remember { mutableStateOf("") }
-    var editedBufferMinutes by remember { mutableIntStateOf(30) }
+    var editedBufferMinutes by remember(defaultBufferMinutes) { mutableIntStateOf(defaultBufferMinutes) }
     var editedLat by remember { mutableStateOf("") }
     var editedLon by remember { mutableStateOf("") }
+    var coordSourceNote by remember { mutableStateOf<String?>(null) }
     var isLookingUpCoords by remember { mutableStateOf(false) }
     var coordLookupMessage by remember { mutableStateOf<String?>(null) }
 
     fun applyParsedTicket(res: ExtractedTicket) {
+        importErrorMessage = null
         extractedTicket = res
         editedDestination = res.destination ?: ""
         editedOrigin = res.origin ?: ""
@@ -120,29 +132,61 @@ fun SmartTicketImportSheet(
         editedPnr = res.pnr ?: ""
         editedScheduledTime = res.scheduledArrivalTimeStr ?: ""
         coordLookupMessage = null
-        val matched = resolvePresetDestination(editedDestination)
-        editedLat = matched?.lat?.toString() ?: ""
-        editedLon = matched?.lon?.toString() ?: ""
-    }
 
-    // Automatically parse if shared text was provided
-    LaunchedEffect(initialSharedText) {
-        if (!initialSharedText.isNullOrBlank()) {
-            val res = TicketImportManager.extractFromText(initialSharedText)
-            applyParsedTicket(res)
+        val matched = resolvePresetDestination(editedDestination)
+        if (matched != null) {
+            editedLat = matched.lat.toString()
+            editedLon = matched.lon.toString()
+            coordSourceNote = "Matched offline directory hub (${matched.name}) — please confirm"
+        } else {
+            editedLat = ""
+            editedLon = ""
+            coordSourceNote = null
         }
     }
 
-    // PDF Document Picker
+    fun handleImportResult(result: TicketImportResult) {
+        when (result) {
+            is TicketImportResult.Success -> applyParsedTicket(result.ticket)
+            is TicketImportResult.Failure -> {
+                importErrorMessage = result.message
+                extractedTicket = null
+            }
+        }
+    }
+
+    // Handle shared text or shared PDF/Image URI from Android Share Sheet
+    LaunchedEffect(initialSharedText, initialSharedUri, initialSharedMime) {
+        if (!initialSharedText.isNullOrBlank()) {
+            applyParsedTicket(TicketImportManager.extractFromText(initialSharedText))
+        } else if (initialSharedUri != null) {
+            isProcessing = true
+            importErrorMessage = null
+            try {
+                val resolvedMime = initialSharedMime ?: context.contentResolver.getType(initialSharedUri) ?: ""
+                val result = if (resolvedMime.contains("pdf", ignoreCase = true) ||
+                    initialSharedUri.toString().endsWith(".pdf", ignoreCase = true)
+                ) {
+                    TicketImportManager.extractFromPdfResult(context, initialSharedUri)
+                } else {
+                    TicketImportManager.extractFromImageResult(context, initialSharedUri)
+                }
+                handleImportResult(result)
+            } finally {
+                isProcessing = false
+            }
+        }
+    }
+
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
                 isProcessing = true
+                importErrorMessage = null
                 try {
-                    val result = TicketImportManager.extractFromPdf(context, uri)
-                    applyParsedTicket(result)
+                    handleImportResult(TicketImportManager.extractFromPdfResult(context, uri))
                 } finally {
                     isProcessing = false
                 }
@@ -150,16 +194,15 @@ fun SmartTicketImportSheet(
         }
     }
 
-    // Image Picker (Zero-permission photo picker)
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
                 isProcessing = true
+                importErrorMessage = null
                 try {
-                    val result = TicketImportManager.extractFromImage(context, uri)
-                    applyParsedTicket(result)
+                    handleImportResult(TicketImportManager.extractFromImageResult(context, uri))
                 } finally {
                     isProcessing = false
                 }
@@ -172,81 +215,204 @@ fun SmartTicketImportSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = theme.surface,
+        containerColor = colors.surface,
         dragHandle = null
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = NocturneTheme.spacing.screenMargin, vertical = 14.dp)
                 .verticalScroll(rememberScrollState())
                 .testTag("smart_ticket_import_sheet")
         ) {
-            // Header
+            // Clean Editorial Header (cleared cleanly below system status bar)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "SMART TICKET IMPORT",
-                        color = theme.ink,
-                        fontSize = 15.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
+                        text = if (extractedTicket == null) "Import ticket" else "Verify extracted ticket",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = colors.ink
                     )
                     Text(
-                        text = "LOCAL-FIRST EXTRACTION & ARRIVAL CALIBRATION",
-                        color = theme.muted,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace
+                        text = if (extractedTicket == null) {
+                            "Offline OCR & local parsing — nothing uploaded"
+                        } else {
+                            "Extracted draft — confirm before starting tracking"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.muted
                     )
                 }
 
-                IconButton(onClick = onDismiss) {
-                    Icon(imageVector = Icons.Default.Close, contentDescription = "Close", tint = theme.ink)
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(NocturneTheme.sizes.minTouchTarget)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close ticket import",
+                        tint = colors.ink
+                    )
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
-            TricolorStripe()
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            NocturneHairlineDivider()
+            Spacer(modifier = Modifier.height(16.dp))
 
             if (isProcessing) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(180.dp),
+                        .height(190.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(color = theme.warn, modifier = Modifier.size(36.dp))
-                        Spacer(modifier = Modifier.height(12.dp))
+                        CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(34.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
                         Text(
-                            text = "PARSING TICKET ON-DEVICE...",
-                            color = theme.ink,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold
+                            text = "Reading ticket on-device...",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.ink
                         )
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Extracting timetable, stations & booking reference locally",
-                            color = theme.muted,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
+                            text = "Extracting stations, booking code, and arrival schedule locally",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.muted
                         )
                     }
                 }
             } else if (extractedTicket == null) {
-                // Source Selector Screen
-                Text(
-                    text = "SELECT TICKET SOURCE:",
-                    color = theme.muted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+                // Step 1: Source Selector
+                SectionHeader(title = "Choose a file (max 15 MB)")
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (!importErrorMessage.isNullOrBlank()) {
+                    StatusLine(
+                        text = importErrorMessage!!,
+                        tone = NocturneTone.ERROR,
+                        testTag = "ticket_import_error_status"
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(NocturneTheme.radius.md),
+                        color = colors.surfaceSubtle,
+                        border = BorderStroke(NocturneTheme.borders.hairline, colors.border),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 84.dp)
+                            .clickable(role = Role.Button) {
+                                importErrorMessage = null
+                                pdfPickerLauncher.launch(arrayOf("application/pdf"))
+                            }
+                            .testTag("import_pdf_button")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Description,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "PDF e-ticket",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.ink
+                            )
+                            Text(
+                                text = "IRCTC, Bus, Rail",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.muted
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(NocturneTheme.radius.md),
+                        color = colors.surfaceSubtle,
+                        border = BorderStroke(NocturneTheme.borders.hairline, colors.border),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 84.dp)
+                            .clickable(role = Role.Button) {
+                                importErrorMessage = null
+                                imagePickerLauncher.launch("image/*")
+                            }
+                            .testTag("import_image_button")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Image,
+                                contentDescription = null,
+                                tint = colors.okText,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Image / OCR",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.ink
+                            )
+                            Text(
+                                text = "Screenshot, Photo",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.muted
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+                SectionHeader(title = "Or paste booking SMS / text")
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = rawInputText,
+                    onValueChange = {
+                        rawInputText = it
+                        importErrorMessage = null
+                    },
+                    placeholder = {
+                        Text(
+                            "Paste reservation SMS, WhatsApp booking, or PNR text...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.muted
+                        )
+                    },
+                    shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(104.dp)
+                        .testTag("ticket_raw_text_input"),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.border,
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink
+                    )
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -255,198 +421,82 @@ fun SmartTicketImportSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // PDF Import
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .background(theme.navyDeep, RoundedCornerShape(3.dp))
-                            .border(1.dp, theme.border, RoundedCornerShape(3.dp))
-                            .clickable { pdfPickerLauncher.launch(arrayOf("application/pdf")) }
-                            .padding(14.dp)
-                            .testTag("import_pdf_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(imageVector = Icons.Default.Description, contentDescription = null, tint = theme.warn, modifier = Modifier.size(24.dp))
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(text = "PDF E-TICKET", color = theme.ink, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                            Text(text = "IRCTC, Bus, Rail", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
-                        }
-                    }
-
-                    // Image / Screenshot Import
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .background(theme.navyDeep, RoundedCornerShape(3.dp))
-                            .border(1.dp, theme.border, RoundedCornerShape(3.dp))
-                            .clickable { imagePickerLauncher.launch("image/*") }
-                            .padding(14.dp)
-                            .testTag("import_image_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(imageVector = Icons.Default.Image, contentDescription = null, tint = theme.okText, modifier = Modifier.size(24.dp))
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(text = "IMAGE / OCR", color = theme.ink, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                            Text(text = "Photo, Screenshot", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Paste or Share Text Input
-                Text(
-                    text = "OR PASTE TICKET TEXT / SMS:",
-                    color = theme.muted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = rawInputText,
-                    onValueChange = { rawInputText = it },
-                    placeholder = { Text("Paste reservation SMS, WhatsApp booking, or PNR confirmation...", color = theme.muted, fontSize = 11.sp) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(100.dp)
-                        .testTag("ticket_raw_text_input"),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = theme.warn,
-                        unfocusedBorderColor = theme.border,
-                        focusedTextColor = theme.ink,
-                        unfocusedTextColor = theme.ink
-                    )
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    TactileButton(
-                        text = "PASTE CLIPBOARD",
+                    NocturneButton(
+                        text = "Paste",
                         onClick = {
                             val clip = clipboardManager.getText()?.text
                             if (!clip.isNullOrBlank()) {
                                 rawInputText = clip
+                                importErrorMessage = null
                             } else {
-                                Toast.makeText(context, "Clipboard empty", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
                             }
                         },
                         icon = Icons.Default.ContentPaste,
                         isSecondary = true,
-                        modifier = Modifier.weight(1f)
+                        minHeight = 48.dp,
+                        modifier = Modifier.weight(0.9f)
                     )
-
-                    Spacer(modifier = Modifier.width(10.dp))
-
-                    TactileButton(
-                        text = "PARSE TEXT",
+                    NocturneButton(
+                        text = "Extract details",
                         onClick = {
                             if (rawInputText.isNotBlank()) {
-                                val result = TicketImportManager.extractFromText(rawInputText)
-                                applyParsedTicket(result)
+                                applyParsedTicket(TicketImportManager.extractFromText(rawInputText))
                             } else {
-                                Toast.makeText(context, "Please enter ticket text", Toast.LENGTH_SHORT).show()
+                                importErrorMessage = "Paste booking text or choose a PDF/image file first."
                             }
                         },
                         icon = Icons.Default.Check,
+                        minHeight = 48.dp,
                         testTag = "parse_ticket_text_button",
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1.1f)
                     )
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Sample Demo Templates
-                Text(
-                    text = "QUICK DEMO TEMPLATES:",
-                    color = theme.muted,
-                    fontSize = 9.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(16.dp))
+                SectionHeader(title = "Sample bookings")
+                Spacer(modifier = Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DemoTemplateChip(label = "IRCTC Train", onClick = {
+                    SampleTicketChip(label = "IRCTC Train") {
                         rawInputText = "PNR: 452-9182341 Train: 12631 Nellai Superfast Express\nFrom: Chennai Central (MAS) To: Tirunelveli Junction (TEN)\nDeparture: 20:10 Scheduled Arrival: 06:40 Berth: S3-45"
-                    })
-                    DemoTemplateChip(label = "Intercity Bus", onClick = {
+                    }
+                    SampleTicketChip(label = "Intercity Bus") {
                         rawInputText = "KPN Travels Ticket #KP-99214\nOrigin: Bangalore City (SBC) Destination: Madurai Junction\nBoarding: Madiwala 22:15 Scheduled Drop: 05:30 AC Sleeper"
-                    })
-                }
-            } else {
-                // Editable Review Screen
-                val ticket = extractedTicket!!
-
-                // Extraction Confidence Badge
-                val confPercent = (ticket.confidenceScore * 100).toInt()
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            if (confPercent >= 70) Color(0xFF1B382B) else Color(0xFF332A15),
-                            RoundedCornerShape(3.dp)
-                        )
-                        .border(
-                            1.dp,
-                            if (confPercent >= 70) Color(0xFF4CAF50) else theme.warn,
-                            RoundedCornerShape(3.dp)
-                        )
-                        .padding(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (confPercent >= 70) Icons.Default.Check else Icons.Default.Warning,
-                                contentDescription = null,
-                                tint = if (confPercent >= 70) Color(0xFF81C784) else theme.warn,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "$confPercent% CONFIDENCE EXTRACTION",
-                                color = if (confPercent >= 70) Color(0xFF81C784) else theme.warnText,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        if (!ticket.operator.isNullOrEmpty()) {
-                            Text(
-                                text = ticket.operator,
-                                color = Color.White,
-                                fontSize = 9.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
                     }
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+            } else {
+                // Step 2: Explicit Draft Extraction Verification Screen
+                val ticket = extractedTicket!!
+                val confPercent = (ticket.confidenceScore * 100).toInt()
+                val isHighConfidence = confPercent >= 70 && ticket.ambiguousFields.isEmpty()
+
+                StatusLine(
+                    text = buildString {
+                        append("Extracted draft ($confPercent% match)")
+                        ticket.operator?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                    },
+                    tone = if (isHighConfidence) NocturneTone.INFO else NocturneTone.WARNING,
+                    testTag = "ticket_extraction_confidence_status"
+                )
 
                 if (ticket.ambiguousFields.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "REVIEW REQUIRED: ${ticket.ambiguousFields.joinToString(", ")}",
-                        color = theme.warnText,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace
+                    StatusLine(
+                        text = "Review needed: ${ticket.ambiguousFields.joinToString(", ")}",
+                        tone = NocturneTone.WARNING
                     )
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Editable Destination Field
-                Text(text = "DESTINATION STATION / DROP-OFF:", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                // Editable Destination
+                Text(
+                    text = "Destination station / drop-off (extracted — confirm)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.muted
+                )
+                Spacer(modifier = Modifier.height(4.dp))
                 OutlinedTextField(
                     value = editedDestination,
                     onValueChange = { newVal ->
@@ -455,15 +505,22 @@ fun SmartTicketImportSheet(
                         if (matched != null) {
                             editedLat = matched.lat.toString()
                             editedLon = matched.lon.toString()
+                            coordSourceNote = "Matched offline directory hub (${matched.name}) — please confirm"
+                        } else if (coordSourceNote?.startsWith("Matched offline") == true) {
+                            coordSourceNote = null
                         }
                     },
-                    placeholder = { Text("e.g. Tirunelveli Junction", color = theme.muted) },
-                    modifier = Modifier.fillMaxWidth().testTag("ticket_edit_destination"),
+                    placeholder = { Text("e.g. Tirunelveli Junction", color = colors.muted) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ticket_edit_destination"),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = theme.warn,
-                        unfocusedBorderColor = theme.border,
-                        focusedTextColor = theme.ink,
-                        unfocusedTextColor = theme.ink
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.border,
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink
                     )
                 )
 
@@ -471,58 +528,83 @@ fun SmartTicketImportSheet(
                 val resolvedLon = editedLon.trim().toDoubleOrNull()
                 val hasValidCoords = resolvedLat != null && resolvedLon != null && GeoMath.isValidCoordinate(resolvedLat, resolvedLon)
 
-                if (!hasValidCoords) {
-                    Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "COORDINATES REQUIRED (NOT IN OFFLINE HUB DIRECTORY):",
-                        color = theme.warnText,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
+                        text = if (hasValidCoords) {
+                            coordSourceNote ?: "User-entered coordinates"
+                        } else {
+                            "Coordinates missing — look up OSM or enter lat/lon"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (hasValidCoords) colors.okText else colors.warnText,
+                        modifier = Modifier.weight(1f)
                     )
-                } else {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "DESTINATION COORDINATES:",
-                        color = theme.muted,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
+                    if (hasValidCoords) {
+                        TextButton(
+                            onClick = {
+                                editedLat = ""
+                                editedLon = ""
+                                coordSourceNote = null
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Clear", style = MaterialTheme.typography.labelMedium, color = colors.muted)
+                        }
+                    }
                 }
+
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedTextField(
                         value = editedLat,
-                        onValueChange = { editedLat = it },
-                        placeholder = { Text("Lat (e.g. 13.0827)", color = theme.muted, fontSize = 11.sp) },
+                        onValueChange = {
+                            editedLat = it
+                            coordSourceNote = "Confirmed manual coordinate"
+                        },
+                        placeholder = { Text("Latitude", color = colors.muted) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        shape = RoundedCornerShape(NocturneTheme.radius.sm),
                         modifier = Modifier.weight(1f),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = theme.warn,
-                            unfocusedBorderColor = theme.border,
-                            focusedTextColor = theme.ink,
-                            unfocusedTextColor = theme.ink
+                            focusedBorderColor = colors.accent,
+                            unfocusedBorderColor = colors.border,
+                            focusedTextColor = colors.ink,
+                            unfocusedTextColor = colors.ink
                         )
                     )
                     OutlinedTextField(
                         value = editedLon,
-                        onValueChange = { editedLon = it },
-                        placeholder = { Text("Lon (e.g. 80.2707)", color = theme.muted, fontSize = 11.sp) },
+                        onValueChange = {
+                            editedLon = it
+                            coordSourceNote = "Confirmed manual coordinate"
+                        },
+                        placeholder = { Text("Longitude", color = colors.muted) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        shape = RoundedCornerShape(NocturneTheme.radius.sm),
                         modifier = Modifier.weight(1f),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = theme.warn,
-                            unfocusedBorderColor = theme.border,
-                            focusedTextColor = theme.ink,
-                            unfocusedTextColor = theme.ink
+                            focusedBorderColor = colors.accent,
+                            unfocusedBorderColor = colors.border,
+                            focusedTextColor = colors.ink,
+                            unfocusedTextColor = colors.ink
                         )
                     )
                 }
 
                 if (onLookupDestination != null && editedDestination.isNotBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    TactileButton(
-                        text = if (isLookingUpCoords) "LOOKING UP VIA OSM..." else "LOOKUP COORDINATES (CACHE / OSM)",
+                    NocturneButton(
+                        text = if (isLookingUpCoords) "Looking up via cache / OSM..." else "Look up coordinates (cache / OSM)",
                         onClick = {
                             if (!isLookingUpCoords) {
                                 scope.launch {
@@ -535,19 +617,20 @@ fun SmartTicketImportSheet(
                                         if (found != null) {
                                             editedLat = found.lat.toString()
                                             editedLon = found.lon.toString()
-                                            coordLookupMessage = "Resolved: ${found.name} (${found.locality})"
+                                            coordSourceNote = "Resolved via ${found.category}: ${found.name}"
+                                            coordLookupMessage = "Resolved ${found.name} (${found.locality})"
                                         } else {
-                                            coordLookupMessage = "No OSM match for '$editedDestination'. Enter coordinates manually."
+                                            coordLookupMessage = "No OSM match for '$editedDestination'. Enter lat/lon manually."
                                         }
                                     } else {
                                         coordLookupMessage = result.exceptionOrNull()?.message
-                                            ?: "Coordinate lookup failed. Enter lat/lon manually."
+                                            ?: "Lookup failed. Enter coordinates manually."
                                     }
                                 }
                             }
                         },
                         isSecondary = true,
-                        minHeight = 40.dp,
+                        minHeight = 48.dp,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -556,56 +639,67 @@ fun SmartTicketImportSheet(
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = coordLookupMessage!!,
-                        color = if (hasValidCoords) theme.okText else theme.warnText,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (hasValidCoords) colors.okText else colors.warnText
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                // Editable Origin Field
-                Text(text = "ORIGIN / BOARDING POINT:", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                // Editable Origin
+                Text(
+                    text = "Origin / boarding point (optional)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.muted
+                )
+                Spacer(modifier = Modifier.height(4.dp))
                 OutlinedTextField(
                     value = editedOrigin,
                     onValueChange = { editedOrigin = it },
-                    placeholder = { Text("e.g. Chennai Central", color = theme.muted) },
-                    modifier = Modifier.fillMaxWidth().testTag("ticket_edit_origin"),
+                    placeholder = { Text("e.g. Chennai Central", color = colors.muted) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ticket_edit_origin"),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = theme.warn,
-                        unfocusedBorderColor = theme.border,
-                        focusedTextColor = theme.ink,
-                        unfocusedTextColor = theme.ink
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.border,
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink
                     )
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Transport Mode Selector
-                Text(text = "CONFIRMED TRANSPORT MODE:", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                // Transport Mode
+                Text(
+                    text = "Confirmed transport mode",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.muted
+                )
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val modes = listOf("BUS" to "Intercity Bus", "TRAIN" to "Rail Corridor", "CAR" to "Car / Shared")
+                    val modes = listOf("BUS" to "Bus", "TRAIN" to "Rail", "CAR" to "Other")
                     modes.forEach { (mKey, mLabel) ->
                         val isSel = editedMode.equals(mKey, ignoreCase = true)
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .background(if (isSel) theme.navyDeep else theme.bg, RoundedCornerShape(2.dp))
-                                .border(1.dp, if (isSel) theme.warn else theme.border, RoundedCornerShape(2.dp))
-                                .clickable { editedMode = mKey }
-                                .padding(vertical = 8.dp),
+                                .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                                .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                                .background(if (isSel) colors.primaryActionBg else colors.surfaceSubtle)
+                                .semantics { selected = isSel }
+                                .clickable(role = Role.RadioButton) { editedMode = mKey },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = mLabel,
-                                color = if (isSel) Color.White else theme.ink,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isSel) colors.primaryActionFg else colors.ink
                             )
                         }
                     }
@@ -613,39 +707,56 @@ fun SmartTicketImportSheet(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // PNR & Scheduled Arrival Row
+                // PNR & Scheduled Arrival
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "PNR / TICKET #:", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                        Text(
+                            text = "PNR / booking #",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.muted
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
                         OutlinedTextField(
                             value = editedPnr,
                             onValueChange = { editedPnr = it },
-                            placeholder = { Text("Optional", color = theme.muted) },
-                            modifier = Modifier.fillMaxWidth().testTag("ticket_edit_pnr"),
+                            placeholder = { Text("Optional", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_pnr"),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = theme.warn,
-                                unfocusedBorderColor = theme.border,
-                                focusedTextColor = theme.ink,
-                                unfocusedTextColor = theme.ink
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
                             )
                         )
                     }
-
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "SCHEDULED ARRIVAL:", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                        Text(
+                            text = "Scheduled arrival",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.muted
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
                         OutlinedTextField(
                             value = editedScheduledTime,
                             onValueChange = { editedScheduledTime = it },
-                            placeholder = { Text("e.g. 06:40", color = theme.muted) },
-                            modifier = Modifier.fillMaxWidth().testTag("ticket_edit_arrival"),
+                            placeholder = { Text("e.g. 06:40", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_arrival"),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = theme.warn,
-                                unfocusedBorderColor = theme.border,
-                                focusedTextColor = theme.ink,
-                                unfocusedTextColor = theme.ink
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
                             )
                         )
                     }
@@ -653,25 +764,47 @@ fun SmartTicketImportSheet(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Wake-Up Buffer Selector
-                Text(text = "WAKE-UP ALARM BUFFER:", color = theme.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                // Wake-up Buffer
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Wake-up buffer",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.muted
+                    )
+                    Text(
+                        text = "${editedBufferMinutes}m prior",
+                        style = NocturneNumericTypography.metricCaption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.warnText
+                    )
+                }
                 Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(15, 30, 45, 60).forEach { mins ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    com.example.data.repository.UserSettingsRepository.SUPPORTED_WAKE_UP_BUFFERS.forEach { mins ->
                         val isSel = editedBufferMinutes == mins
                         Box(
                             modifier = Modifier
-                                .background(if (isSel) theme.navyDeep else theme.bg, RoundedCornerShape(2.dp))
-                                .border(1.dp, if (isSel) theme.warn else theme.border, RoundedCornerShape(2.dp))
-                                .clickable { editedBufferMinutes = mins }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .weight(1f)
+                                .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                                .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                                .background(if (isSel) colors.primaryActionBg else colors.surfaceSubtle)
+                                .semantics { selected = isSel }
+                                .clickable(role = Role.RadioButton) { editedBufferMinutes = mins },
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "${mins}M",
-                                color = if (isSel) theme.warnText else theme.ink,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
+                                text = "${mins}m",
+                                style = NocturneNumericTypography.metricCaption.copy(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = if (isSel) colors.primaryActionFg else colors.ink
                             )
                         }
                     }
@@ -679,19 +812,17 @@ fun SmartTicketImportSheet(
 
                 Spacer(modifier = Modifier.height(18.dp))
 
-                // Confirm Import Action
-                TactileButton(
-                    text = "CONFIRM & INITIALIZE JOURNEY",
+                NocturneButton(
+                    text = "Confirm & start journey",
                     onClick = {
                         if (editedDestination.isBlank()) {
-                            Toast.makeText(context, "Destination required", Toast.LENGTH_SHORT).show()
-                            return@TactileButton
+                            Toast.makeText(context, "Destination name is required", Toast.LENGTH_SHORT).show()
+                            return@NocturneButton
                         }
                         if (!hasValidCoords) {
-                            Toast.makeText(context, "Valid destination latitude/longitude required", Toast.LENGTH_LONG).show()
-                            return@TactileButton
+                            Toast.makeText(context, "Look up or enter valid destination coordinates first", Toast.LENGTH_LONG).show()
+                            return@NocturneButton
                         }
-
                         val resolvedEpochMs = if (editedScheduledTime.isNotBlank()) {
                             TicketParser.parseTimeToTimestamp(editedScheduledTime) ?: ticket.scheduledArrivalEpochMs
                         } else {
@@ -716,51 +847,52 @@ fun SmartTicketImportSheet(
                     },
                     icon = Icons.Default.Check,
                     testTag = "confirm_ticket_import_button",
-                    minHeight = 50.dp,
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                TactileButton(
-                    text = "BACK TO SCANNER",
-                    onClick = { extractedTicket = null },
+                NocturneButton(
+                    text = "Back to input",
+                    onClick = {
+                        extractedTicket = null
+                        importErrorMessage = null
+                    },
                     isSecondary = true,
+                    minHeight = 48.dp,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
         }
     }
 
-    // Overwrite Confirmation Dialog
     if (showOverwriteDialog && activeJourney != null) {
         AlertDialog(
             onDismissRequest = { showOverwriteDialog = false },
+            containerColor = colors.surface,
+            titleContentColor = colors.ink,
+            textContentColor = colors.muted,
             title = {
                 Text(
-                    text = "REPLACE ACTIVE JOURNEY?",
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
+                    text = "Replace active journey?",
+                    style = MaterialTheme.typography.titleLarge
                 )
             },
             text = {
                 Text(
-                    text = "An active surveillance journey to '${activeJourney.destinationName}' is currently armed. Initializing this imported ticket will terminate current tracking and replace wake-up alarms.",
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace
+                    text = "Tracking to '${activeJourney.destinationName}' is active. Confirming this imported ticket will end that trip and replace its wake-up alarm.",
+                    style = MaterialTheme.typography.bodyMedium
                 )
             },
             confirmButton = {
-                TactileButton(
-                    text = "REPLACE ACTIVE JOURNEY",
+                TextButton(
                     onClick = {
                         showOverwriteDialog = false
                         val lat = editedLat.trim().toDoubleOrNull()
                         val lon = editedLon.trim().toDoubleOrNull()
                         if (lat == null || lon == null || !GeoMath.isValidCoordinate(lat, lon)) {
-                            Toast.makeText(context, "Valid destination latitude/longitude required", Toast.LENGTH_LONG).show()
-                            return@TactileButton
+                            Toast.makeText(context, "Valid destination coordinates required", Toast.LENGTH_LONG).show()
+                            return@TextButton
                         }
                         val resolvedEpochMs = if (editedScheduledTime.isNotBlank()) {
                             TicketParser.parseTimeToTimestamp(editedScheduledTime) ?: extractedTicket?.scheduledArrivalEpochMs
@@ -779,21 +911,32 @@ fun SmartTicketImportSheet(
                             onConfirmTicket = onConfirmTicket
                         )
                     },
-                    isDanger = true
-                )
+                    modifier = Modifier.heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                ) {
+                    Text(
+                        text = "Replace journey",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.dangerText
+                    )
+                }
             },
             dismissButton = {
-                TactileButton(
-                    text = "KEEP CURRENT JOURNEY",
+                TextButton(
                     onClick = { showOverwriteDialog = false },
-                    isSecondary = true
-                )
+                    modifier = Modifier.heightIn(min = NocturneTheme.sizes.minTouchTarget)
+                ) {
+                    Text(
+                        text = "Keep current",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.ink
+                    )
+                }
             }
         )
     }
 }
 
-private fun resolvePresetDestination(name: String): com.example.data.model.DestinationSuggestion? {
+private fun resolvePresetDestination(name: String): DestinationSuggestion? {
     val lower = name.trim().lowercase()
     if (lower.isEmpty()) return null
     return RoutingRepository.PRESET_TRANSIT_STATIONS.firstOrNull {
@@ -834,15 +977,22 @@ private fun executeConfirmation(
 }
 
 @Composable
-private fun DemoTemplateChip(label: String, onClick: () -> Unit) {
-    val theme = NocturneTheme.colors
+private fun SampleTicketChip(label: String, onClick: () -> Unit) {
+    val colors = NocturneTheme.colors
     Box(
         modifier = Modifier
-            .background(theme.bg, RoundedCornerShape(2.dp))
-            .border(1.dp, theme.border, RoundedCornerShape(2.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .heightIn(min = NocturneTheme.sizes.minTouchTarget)
+            .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+            .background(colors.surfaceSubtle)
+            .border(NocturneTheme.borders.hairline, colors.border, RoundedCornerShape(NocturneTheme.radius.sm))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Text(text = label, color = theme.navy, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.accent
+        )
     }
 }
