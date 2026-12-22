@@ -63,3 +63,32 @@ sealed interface DestinationSearchState {
     data class NoResults(val query: String) : DestinationSearchState
     data class Error(val message: String) : DestinationSearchState
 }
+
+enum class LocationAddressStatus {
+    LIVE_RESOLVED,
+    CACHED_LAST_KNOWN,
+    RESOLVING,
+    UNAVAILABLE
+}
+
+/**
+ * Human-readable reverse-geocoded place description layered independently over GPS coordinates.
+ * Coordinates stay internal for distance/ETA/route calculations and are omitted from normal UI strings.
+ */
+data class HumanReadableLocation(
+    val primaryLabel: String,
+    val secondaryLabel: String,
+    val latitude: Double,
+    val longitude: Double,
+    val resolvedAtMs: Long,
+    val status: LocationAddressStatus
+) {
+    fun isUsableAddress(): Boolean =
+        status == LocationAddressStatus.LIVE_RESOLVED || status == LocationAddressStatus.CACHED_LAST_KNOWN
+
+    fun displayLine(): String = when {
+        secondaryLabel.isNotBlank() && !primaryLabel.equals(secondaryLabel, ignoreCase = true) ->
+            "$primaryLabel · $secondaryLabel"
+        else -> primaryLabel
+    }
+}

@@ -290,7 +290,11 @@ fun MapLibreRenderer(
                         errorMessage.ifBlank { "Unable to load OpenStreetMap vector style." }
                     )
                 } else {
-                    Log.w("NocturneMap", "Transient map tile warning while style active: $errorMessage")
+                    Log.w("NocturneMap", "Map tile unavailable offline/network while cached style active: $errorMessage")
+                    currentOnTileStateChanged(
+                        MapTileLoadState.PARTIAL_OFFLINE,
+                        errorMessage.ifBlank { "Some uncached map tiles are unavailable offline." }
+                    )
                 }
             }
             mapFailListenerRef = listener

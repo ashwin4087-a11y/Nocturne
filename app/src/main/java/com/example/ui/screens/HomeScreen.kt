@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
@@ -36,15 +39,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.DestinationSuggestion
+import com.example.data.model.HumanReadableLocation
 import com.example.data.model.JourneyEntity
 import com.example.data.model.JourneyStatus
+import com.example.data.model.LocationAddressStatus
 import com.example.data.model.ReadinessItem
+import com.example.data.ticket.SavedTicketRecord
 import com.example.ui.components.ActionRow
 import com.example.ui.components.NocturneBrandLogo
 import com.example.ui.components.NocturneButton
@@ -73,10 +81,13 @@ fun HomeScreen(
     onNavigateToSettings: () -> Unit,
     onEndJourney: () -> Unit,
     readinessItems: List<ReadinessItem> = emptyList(),
+    currentLocationAddress: HumanReadableLocation? = null,
+    savedTicket: SavedTicketRecord? = null,
     isTrackingRunning: Boolean = false,
     hasLocationPermission: Boolean = true,
     isExactAlarmPermitted: Boolean = true,
     defaultBufferMinutes: Int = com.example.data.repository.UserSettingsRepository.DEFAULT_WAKE_UP_BUFFER_MINUTES,
+    onRefreshLocationAddress: () -> Unit = {},
     onConfirmImportedTicket: ((
         destinationName: String,
         destinationLat: Double,
@@ -99,6 +110,9 @@ fun HomeScreen(
     val spacing = NocturneTheme.spacing
     var showTicketSheet by rememberSaveable { mutableStateOf(false) }
     val pendingReadinessCount = readinessItems.count { !it.isReady && !it.isOptional }
+    val historicalJourneys = remember(journeyHistory) {
+        journeyHistory.filter { it.status != JourneyStatus.ACTIVE }
+    }
 
     LaunchedEffect(initialSharedTicketText, initialSharedTicketUri) {
         if (!initialSharedTicketText.isNullOrBlank() || initialSharedTicketUri != null) {
@@ -246,7 +260,11 @@ fun HomeScreen(
                         if (onConfirmImportedTicket != null || onOpenTicketImport != null) {
                             Spacer(modifier = Modifier.height(10.dp))
                             NocturneButton(
-                                text = "Import ticket (PDF, SMS, photo)",
+                                text = if (savedTicket != null) {
+                                    "Ticket (${savedTicket.destinationName}) · Import"
+                                } else {
+                                    "Import ticket (PDF, SMS, photo)"
+                                },
                                 onClick = {
                                     if (onOpenTicketImport != null) {
                                         onOpenTicketImport()
@@ -261,21 +279,29 @@ fun HomeScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
+
+                        if (currentLocationAddress != null) {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            CurrentAddressSummaryRow(
+                                address = currentLocationAddress,
+                                onRefresh = onRefreshLocationAddress
+                            )
+                        }
                     }
                 }
 
-                // Recent Journeys Section (elevated presence with clean hairline rows)
+                // Recent Journeys Section (strictly historical rows; ACTIVE trips stay in top focal block)
                 item {
                     Spacer(modifier = Modifier.height(26.dp))
                     SectionHeader(
                         title = "Recent journeys",
-                        trailing = "${journeyHistory.size} logged locally",
+                        trailing = "${historicalJourneys.size} logged locally",
                         modifier = Modifier.padding(bottom = 10.dp)
                     )
                     NocturneHairlineDivider()
                 }
 
-                if (journeyHistory.isEmpty()) {
+                if (historicalJourneys.isEmpty()) {
                     item {
                         Box(
                             modifier = Modifier
@@ -291,7 +317,7 @@ fun HomeScreen(
                         NocturneHairlineDivider()
                     }
                 } else {
-                    val displayedTrips = journeyHistory.take(8)
+                    val displayedTrips = historicalJourneys.take(8)
                     itemsIndexed(displayedTrips, key = { _, item -> item.id }) { _, trip ->
                         RecentJourneyRow(journey = trip)
                     }
@@ -440,7 +466,69 @@ private fun ActiveJourneySummaryPanel(
 }
 
 @Composable
-private fun RecentJourneyRow(journey: JourneyEntity) {
+private fun CurrentAddressSummaryRow(
+    address: HumanReadableLocation,
+    onRefresh: () -> Unit
+) {
+    val colors = NocturneTheme.colors
+    val prefix = when (address.status) {
+        LocationAddressStatus.LIVE_RESOLVED -> "Current area"
+        LocationAddressStatus.CACHED_LAST_KNOWN -> "Last known area"
+        LocationAddressStatus.RESOLVING -> "Locating"
+        LocationAddressStatus.UNAVAILABLE -> "Location"
+    }
+    NocturneSurfaceCard(
+        containerColor = colors.surfaceSubtle,
+        borderColor = colors.border,
+        cornerRadius = NocturneTheme.radius.md,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("home_current_location_card"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "$prefix · ${address.primaryLabel}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (address.secondaryLabel.isNotBlank()) {
+                    Text(
+                        text = address.secondaryLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                    .clickable(role = Role.Button, onClick = onRefresh)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Refresh",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.accent
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RecentJourneyRow(journey: JourneyEntity) {
     val colors = NocturneTheme.colors
     val dateStr = remember(journey.startTimestamp) {
         SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(journey.startTimestamp))
@@ -450,7 +538,11 @@ private fun RecentJourneyRow(journey: JourneyEntity) {
         "CAR" -> "Road"
         else -> if (journey.routeDistanceSource == "MAPPED_ROUTE") "OSRM road" else "Bus"
     }
-    val isCompleted = journey.status == JourneyStatus.COMPLETED
+    val (statusLabel, dotColor, statusTextColor) = when (journey.status) {
+        JourneyStatus.ACTIVE -> Triple("Live now", colors.ok, colors.okText)
+        JourneyStatus.COMPLETED -> Triple("Completed", colors.ok, colors.okText)
+        else -> Triple("Ended early", colors.muted.copy(alpha = 0.65f), colors.muted)
+    }
 
     ActionRow(
         title = journey.destinationName,
@@ -461,17 +553,17 @@ private fun RecentJourneyRow(journey: JourneyEntity) {
                     modifier = Modifier
                         .size(7.dp)
                         .background(
-                            color = if (isCompleted) colors.ok else colors.muted.copy(alpha = 0.65f),
+                            color = dotColor,
                             shape = CircleShape
                         )
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (isCompleted) "Completed" else "Ended early",
+                    text = statusLabel,
                     style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = if (isCompleted) FontWeight.SemiBold else FontWeight.Medium
+                        fontWeight = if (journey.status != JourneyStatus.CANCELLED && journey.status != JourneyStatus.IDLE) FontWeight.SemiBold else FontWeight.Medium
                     ),
-                    color = if (isCompleted) colors.okText else colors.muted
+                    color = statusTextColor
                 )
             }
         }

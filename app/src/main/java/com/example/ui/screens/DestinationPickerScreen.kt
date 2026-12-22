@@ -139,7 +139,7 @@ fun DestinationPickerScreen(
         DestinationSuggestion(
             id = "manual_target",
             name = manualName.trim(),
-            locality = String.format(Locale.US, "%.4f, %.4f", parsedManualLat, parsedManualLon),
+            locality = "Saved manual target",
             lat = parsedManualLat!!,
             lon = parsedManualLon!!,
             category = "Manual Coordinates",
@@ -421,7 +421,7 @@ fun DestinationPickerScreen(
                                                         DestinationSuggestion(
                                                             id = "manual_origin",
                                                             name = originManualName.trim(),
-                                                            locality = String.format(Locale.US, "%.4f, %.4f", lat, lon),
+                                                            locality = "Saved manual origin",
                                                             lat = lat,
                                                             lon = lon,
                                                             category = "Manual Coordinates",
@@ -565,17 +565,14 @@ fun DestinationPickerScreen(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "%.4f° N, %.4f° E",
-                                        activeDest.lat,
-                                        activeDest.lon
-                                    ),
-                                    style = NocturneNumericTypography.technicalCode,
-                                    color = colors.muted
-                                )
+                                if (activeDest.id == "manual_target") {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "Manual GPS target saved locally",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.muted
+                                    )
+                                }
                             }
                             if (selectedDestination != null) {
                                 InlineTextAction(
@@ -918,7 +915,7 @@ fun DestinationPickerScreen(
                                             DestinationSuggestion(
                                                 id = "manual_target",
                                                 name = manualName.trim(),
-                                                locality = String.format(Locale.US, "%.4f, %.4f", parsedManualLat, parsedManualLon),
+                                                locality = "Saved manual target",
                                                 lat = parsedManualLat!!,
                                                 lon = parsedManualLon!!,
                                                 category = "Manual Coordinates",

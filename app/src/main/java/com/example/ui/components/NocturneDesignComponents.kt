@@ -542,31 +542,25 @@ fun EtaFigure(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Row(
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Text(
+                text = durationText,
+                style = NocturneNumericTypography.etaDisplay,
+                color = colors.ink,
+                maxLines = 1
+            )
+            if (arrivalClockText.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = durationText,
-                    style = NocturneNumericTypography.etaDisplay,
-                    color = colors.ink,
-                    maxLines = 1
+                    text = arrivalClockText,
+                    style = NocturneNumericTypography.metricCaption.copy(
+                        fontSize = 14.spCompat(),
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = colors.ink.copy(alpha = 0.78f),
+                    maxLines = 2
                 )
-                if (arrivalClockText.isNotBlank()) {
-                    Text(
-                        text = arrivalClockText,
-                        style = NocturneNumericTypography.metricCaption.copy(
-                            fontSize = 14.spCompat(),
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        color = colors.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(bottom = 3.dp)
-                    )
-                }
             }
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(5.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -578,7 +572,7 @@ fun EtaFigure(
                     text = windowAndConfidenceText,
                     style = NocturneNumericTypography.metricCaption,
                     color = colors.muted,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }

@@ -38,10 +38,10 @@
 
 ---
 
-## Verification Status (21 December 2026)
-- **Automated unit & Robolectric tests (`:app:testDebugUnitTest`):** **`168/168` passed** (`25` test suites, `0` failed, `0` skipped — including `31/31` in `TicketPdfImportTest`).
-- **Android Lint (`:app:lintDebug` & `:app:lintVitalRelease`):** Passed with `0` Fatal/Error findings (`intellij-core-32.1.1.jar` and `kotlin-compiler-32.1.1.jar` cached; AGP configuration-cache compatible).
-- **Release Minification & Shrinking (`:app:minifyReleaseWithR8` & `:app:optimizeReleaseResources`):** Passed with zero missing R8 rules (including `@com.squareup.moshi.Json` field rules and ML Kit `ComponentRegistrar` retention).
-- **Signed Production APK (`NOCTURNE-v1.0-release.apk`):** **Built, Signed & Verified** (`46,509,412` bytes, SHA-256 `A6AE944CA7F2756412E9202432D495EE677971F1F667083888720F0D39FECD76`, APK Signature Scheme v2, single RSA-4096 cert `fdfc11a8...`).
-- **Physical Device QA (`Samsung Galaxy S21 FE / SM-G990B2`, Android 16, Stationary/UI/Ticket/Alarm):** **Passed** (`QA-01`–`QA-11`: install & non-debuggable check, Android 16 permissions, PDF `80%` + image `92%` ticket OCR under R8, MapLibre light/dark tiles & pan/recenter, simulated route deviation, TransitWake audio/vibration, exact `AlarmManager` snooze + `+2 min` extend, `I'm Awake`, and clean `End journey` teardown).
+## Verification Status (22 December 2026)
+- **Automated unit & Robolectric tests (`:app:testDebugUnitTest`):** **`177/177` passed** (`26` test suites, `0` failed, `0` skipped — including `9/9` offline readiness & reverse-geocoding tests and `31/31` in `TicketPdfImportTest`).
+- **Android Lint (`:app:lintVitalRelease`):** Passed with `0` Fatal/Error findings (`intellij-core-32.1.1.jar` and `kotlin-compiler-32.1.1.jar` cached; AGP configuration-cache compatible).
+- **Release Minification & Shrinking (`:app:minifyReleaseWithR8` & `:app:optimizeReleaseResources`):** Passed cleanly (`46,544,332` bytes).
+- **Signed Production APK (`NOCTURNE-v1.0-release.apk`):** **Built, Signed & Verified** (`46,544,332` bytes, SHA-256 `AC09427E78BF7510D37B4409EBEA99B7E7DE7C62543E35D7931E04A143864AE3`, APK Signature Scheme v2, single RSA-4096 cert `fdfc11a8...`).
+- **Physical Device & Offline Airplane-Mode QA (`Samsung Galaxy S21 FE / SM-G990B2`, Android 16):** **Passed** (`QA-01`–`QA-11` + controlled Airplane Mode / Wi-Fi-off validation: live Nominatim reverse-geocoded origin `West Tambaram · Tambaram, Tamil Nadu, 600045`, offline `Last known area` fallback, cached vector tiles + route corridor during active Airplane Mode tracking, offline foreground GPS lock-screen continuity, offline alarm + exact `RTC_WAKEUP` snooze + `I'm Awake` + clean `End journey`, unclipped expanded ETA arrival readout, and historical `Recent journeys` exclusion of `ACTIVE` trips; offline persisted Room route reuse and live recovery transitions are verified by `OfflineReadinessAndLocationIntelligenceTest`).
 - **Live Moving-Journey Validation (`QA-12`, scheduled 23 December 2026):** **PENDING** — real outdoor highway/rail GPS velocity, multi-hour battery drain, live detour detection, and arrival wake-up while asleep must pass before final v1.0 release tagging/certification.

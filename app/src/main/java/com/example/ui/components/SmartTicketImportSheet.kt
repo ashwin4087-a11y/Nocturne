@@ -74,6 +74,7 @@ import com.example.data.model.FieldExtractionConfidence
 import com.example.data.model.JourneyEntity
 import com.example.data.model.TicketExtractionMethod
 import com.example.data.repository.RoutingRepository
+import com.example.data.ticket.SavedTicketRecord
 import com.example.data.ticket.TicketImportManager
 import com.example.data.ticket.TicketImportResult
 import com.example.data.ticket.TicketImportSourceType
@@ -101,6 +102,7 @@ fun SmartTicketImportSheet(
         scheduledArrivalMs: Long?,
         originName: String?
     ) -> Unit,
+    savedTicket: SavedTicketRecord? = null,
     defaultBufferMinutes: Int = com.example.data.repository.UserSettingsRepository.DEFAULT_WAKE_UP_BUFFER_MINUTES,
     onLookupDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
     initialSharedText: String? = null,
@@ -378,6 +380,12 @@ fun SmartTicketImportSheet(
                     }
                 }
             } else if (extractedTicket == null) {
+                // Saved Offline Ticket Summary (when previously confirmed offline or online)
+                if (savedTicket != null) {
+                    SavedOfflineTicketCard(savedTicket = savedTicket)
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
+
                 // Step 1: Source Selector
                 SectionHeader(title = "Choose a file (max 15 MB)")
                 Spacer(modifier = Modifier.height(10.dp))
@@ -1428,5 +1436,78 @@ private fun SampleTicketChip(label: String, onClick: () -> Unit) {
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = colors.accent
         )
+    }
+}
+
+@Composable
+private fun SavedOfflineTicketCard(savedTicket: SavedTicketRecord) {
+    val colors = NocturneTheme.colors
+    Surface(
+        shape = RoundedCornerShape(NocturneTheme.radius.md),
+        color = colors.surfaceSubtle,
+        border = BorderStroke(NocturneTheme.borders.hairline, colors.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("saved_offline_ticket_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Saved ticket (available offline)",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.okText
+                )
+                savedTicket.pnr?.takeIf { it.isNotBlank() }?.let { pnr ->
+                    Text(
+                        text = "#$pnr",
+                        style = NocturneNumericTypography.technicalCode,
+                        color = colors.ink
+                    )
+                }
+            }
+            Text(
+                text = listOfNotNull(
+                    savedTicket.originName?.takeIf { it.isNotBlank() },
+                    savedTicket.destinationName
+                ).joinToString(" → "),
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.ink
+            )
+            val metaLine = buildList {
+                add(savedTicket.transportMode)
+                savedTicket.operator?.takeIf { it.isNotBlank() }?.let { add(it) }
+                savedTicket.trainName?.takeIf { it.isNotBlank() }?.let { add(it) }
+                savedTicket.serviceNumber?.takeIf { it.isNotBlank() }?.let { add(it) }
+                savedTicket.busType?.takeIf { it.isNotBlank() }?.let { add(it) }
+                savedTicket.seatNumber?.takeIf { it.isNotBlank() }?.let { add("Seat $it") }
+            }.joinToString(" · ")
+            if (metaLine.isNotBlank()) {
+                Text(
+                    text = metaLine,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.muted
+                )
+            }
+            val timingLine = buildList {
+                savedTicket.boardingPoint?.takeIf { it.isNotBlank() }?.let { add("Board: $it") }
+                savedTicket.journeyDateStr?.takeIf { it.isNotBlank() }?.let { add(it) }
+                savedTicket.departureTimeStr?.takeIf { it.isNotBlank() }?.let { add("Dep $it") }
+                savedTicket.scheduledArrivalTimeStr?.takeIf { it.isNotBlank() }?.let { add("Arr $it") }
+            }.joinToString(" · ")
+            if (timingLine.isNotBlank()) {
+                Text(
+                    text = timingLine,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.muted
+                )
+            }
+        }
     }
 }

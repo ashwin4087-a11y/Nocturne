@@ -34,6 +34,13 @@ interface GeocodingProvider {
 }
 
 /**
+ * Replaceable reverse geocoding provider mapping GPS coordinates into a human-readable address.
+ */
+interface ReverseGeocodingProvider {
+    suspend fun reverseGeocode(lat: Double, lon: Double): Result<com.example.data.model.HumanReadableLocation?>
+}
+
+/**
  * Replaceable road routing provider (e.g., OSRM).
  */
 interface RoadRoutingProvider {

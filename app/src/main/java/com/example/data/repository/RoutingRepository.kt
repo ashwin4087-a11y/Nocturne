@@ -332,34 +332,34 @@ class RoutingRepository(
         // 1. Road routing: check persistent Room cache first, then RoadRoutingProvider (OSRM)
         var roadErrorReason: String? = null
         var roadFromDbCache = false
+        var roadFromStaleOfflineCache = false
         var roadRetrievedAtMs: Long? = null
         var roadProviderName: String? = null
         var roadVerificationStatus = "UNVERIFIED"
 
-        val dbCachedRoad = try {
-            persistedRouteDao?.getCachedRouteByKey(roadRouteKey)?.takeIf {
-                (now - it.retrievedAtMs) < CACHE_EXPIRATION_MS &&
-                    it.verificationStatus == RouteGeometryCodec.STATUS_VERIFIED_ROAD_ESTIMATE
-            }
+        val persistedRoadEntity = try {
+            persistedRouteDao?.getCachedRouteByKey(roadRouteKey)
         } catch (e: Exception) {
             null
         }
-
-        val mappedRoad = if (dbCachedRoad != null) {
-            val pts = RouteGeometryCodec.deserialize(dbCachedRoad.geometryJson)
-            if (pts.size >= 2) {
-                roadFromDbCache = true
-                roadRetrievedAtMs = dbCachedRoad.retrievedAtMs
-                roadProviderName = dbCachedRoad.providerName
-                roadVerificationStatus = dbCachedRoad.verificationStatus
-                com.example.routing.VerifiedRoadRoute(
-                    distanceKm = dbCachedRoad.distanceKm,
-                    durationMinutes = dbCachedRoad.durationMinutes,
-                    polylinePoints = pts,
-                    summary = dbCachedRoad.summary,
-                    providerAttribution = dbCachedRoad.providerProvenance
+        val validatedFreshRoad = persistedRoadEntity
+            ?.takeIf { (now - it.retrievedAtMs) < CACHE_EXPIRATION_MS }
+            ?.let {
+                validatePersistedRoadRoute(
+                    entity = it,
+                    originLat = originLat,
+                    originLon = originLon,
+                    destLat = destLat,
+                    destLon = destLon
                 )
-            } else null
+            }
+
+        var mappedRoad = if (validatedFreshRoad != null) {
+            roadFromDbCache = true
+            roadRetrievedAtMs = persistedRoadEntity!!.retrievedAtMs
+            roadProviderName = persistedRoadEntity.providerName
+            roadVerificationStatus = persistedRoadEntity.verificationStatus
+            validatedFreshRoad
         } else if (roadRoutingProvider != null) {
             try {
                 val res = roadRoutingProvider.getRoadRoute(originLat, originLon, destLat, destLon)
@@ -390,7 +390,7 @@ class RoutingRepository(
                     }
                 }
             } catch (e: Exception) {
-                logWarn("Road routing provider unavailable; falling back to corridor circuity model")
+                logWarn("Road routing provider unavailable; checking saved offline corridor fallback")
                 roadErrorReason = e.message
                 null
             }
@@ -398,37 +398,56 @@ class RoutingRepository(
             null
         }
 
+        // Offline fallback: reuse validated Room route geometry even past TTL when live routing failed
+        if (mappedRoad == null && persistedRoadEntity != null) {
+            val offlineFallbackRoad = validatePersistedRoadRoute(
+                entity = persistedRoadEntity,
+                originLat = originLat,
+                originLon = originLon,
+                destLat = destLat,
+                destLon = destLon
+            )
+            if (offlineFallbackRoad != null) {
+                mappedRoad = offlineFallbackRoad
+                roadFromDbCache = true
+                roadFromStaleOfflineCache = true
+                roadRetrievedAtMs = persistedRoadEntity.retrievedAtMs
+                roadProviderName = persistedRoadEntity.providerName
+                roadVerificationStatus = persistedRoadEntity.verificationStatus
+            }
+        }
+
         // 2. Rail routing: check persistent Room cache first, then RailDataProvider (never falls back to road geometry)
         var railErrorReason: String? = null
         var railFromDbCache = false
+        var railFromStaleOfflineCache = false
         var railRetrievedAtMs: Long? = null
         var railProviderName: String? = null
         var railVerificationStatus = "UNVERIFIED"
 
-        val dbCachedRail = try {
-            persistedRouteDao?.getCachedRouteByKey(railRouteKey)?.takeIf {
-                (now - it.retrievedAtMs) < CACHE_EXPIRATION_MS &&
-                    it.verificationStatus == RouteGeometryCodec.STATUS_VERIFIED_RAIL_TRACK
-            }
+        val persistedRailEntity = try {
+            persistedRouteDao?.getCachedRouteByKey(railRouteKey)
         } catch (e: Exception) {
             null
         }
-
-        val mappedRail = if (dbCachedRail != null) {
-            val pts = RouteGeometryCodec.deserialize(dbCachedRail.geometryJson)
-            if (pts.size >= 2) {
-                railFromDbCache = true
-                railRetrievedAtMs = dbCachedRail.retrievedAtMs
-                railProviderName = dbCachedRail.providerName
-                railVerificationStatus = dbCachedRail.verificationStatus
-                com.example.routing.VerifiedRailCorridor(
-                    distanceKm = dbCachedRail.distanceKm,
-                    durationMinutes = dbCachedRail.durationMinutes,
-                    polylinePoints = pts,
-                    summary = dbCachedRail.summary,
-                    providerAttribution = dbCachedRail.providerProvenance
+        val validatedFreshRail = persistedRailEntity
+            ?.takeIf { (now - it.retrievedAtMs) < CACHE_EXPIRATION_MS }
+            ?.let {
+                validatePersistedRailCorridor(
+                    entity = it,
+                    originLat = originLat,
+                    originLon = originLon,
+                    destLat = destLat,
+                    destLon = destLon
                 )
-            } else null
+            }
+
+        var mappedRail = if (validatedFreshRail != null) {
+            railFromDbCache = true
+            railRetrievedAtMs = persistedRailEntity!!.retrievedAtMs
+            railProviderName = persistedRailEntity.providerName
+            railVerificationStatus = persistedRailEntity.verificationStatus
+            validatedFreshRail
         } else if (railDataProvider != null) {
             try {
                 val res = railDataProvider.getRailCorridor(originLat, originLon, destLat, destLon)
@@ -460,12 +479,31 @@ class RoutingRepository(
                     }
                 }
             } catch (e: Exception) {
-                logWarn("Rail geometry provider unavailable; falling back to rail circuity model")
+                logWarn("Rail geometry provider unavailable; checking saved offline rail corridor")
                 railErrorReason = e.message
                 null
             }
         } else {
             null
+        }
+
+        // Offline fallback: reuse validated Room rail track even past TTL when live Overpass query failed
+        if (mappedRail == null && persistedRailEntity != null) {
+            val offlineFallbackRail = validatePersistedRailCorridor(
+                entity = persistedRailEntity,
+                originLat = originLat,
+                originLon = originLon,
+                destLat = destLat,
+                destLon = destLon
+            )
+            if (offlineFallbackRail != null) {
+                mappedRail = offlineFallbackRail
+                railFromDbCache = true
+                railFromStaleOfflineCache = true
+                railRetrievedAtMs = persistedRailEntity.retrievedAtMs
+                railProviderName = persistedRailEntity.providerName
+                railVerificationStatus = persistedRailEntity.verificationStatus
+            }
         }
 
         val routes = mutableListOf<RouteOption>()
@@ -491,12 +529,15 @@ class RoutingRepository(
                 encodedPolyline = null,
                 polylinePoints = if (hasRoadGeometry) mappedRoad!!.polylinePoints else emptyList(),
                 corridorMilestones = generateMilestoneLabels(destName),
-                warningNotice = if (hasRoadGeometry) {
-                    "Estimated road route (${mappedRoad!!.providerAttribution}). Actual bus stops and detours may vary."
-                } else if (!roadErrorReason.isNullOrBlank()) {
-                    "$roadErrorReason Using 1.25x circuity estimate; deviation detection disabled."
-                } else {
-                    "Estimated 1.25x road circuity. No mapped polyline available; cross-track deviation detection disabled."
+                warningNotice = when {
+                    hasRoadGeometry && roadFromStaleOfflineCache ->
+                        "Offline mode: reusing saved road corridor from Room cache (${mappedRoad!!.providerAttribution}). Actual stops may vary."
+                    hasRoadGeometry ->
+                        "Estimated road route (${mappedRoad!!.providerAttribution}). Actual bus stops and detours may vary."
+                    !roadErrorReason.isNullOrBlank() ->
+                        "$roadErrorReason Using 1.25x circuity estimate; deviation detection disabled."
+                    else ->
+                        "Estimated 1.25x road circuity. No mapped polyline available; cross-track deviation detection disabled."
                 },
                 providerName = if (hasRoadGeometry) roadProviderName else null,
                 providerProvenance = if (hasRoadGeometry) mappedRoad!!.providerAttribution else null,
@@ -522,12 +563,15 @@ class RoutingRepository(
                 encodedPolyline = null,
                 polylinePoints = if (hasRailGeometry) mappedRail!!.polylinePoints else emptyList(),
                 corridorMilestones = generateMilestoneLabels(destName),
-                warningNotice = if (hasRailGeometry) {
-                    "Verified railway track corridor (${mappedRail!!.providerAttribution}). Road traffic does not apply."
-                } else if (!railErrorReason.isNullOrBlank()) {
-                    "$railErrorReason Using 1.15x rail circuity for ETA; deviation monitoring disabled (UNAVAILABLE_GEOMETRY)."
-                } else {
-                    "Verified railway track geometry unavailable (UNAVAILABLE_GEOMETRY). Using 1.15x rail circuity for ETA; deviation monitoring disabled."
+                warningNotice = when {
+                    hasRailGeometry && railFromStaleOfflineCache ->
+                        "Offline mode: reusing saved railway corridor from Room cache (${mappedRail!!.providerAttribution})."
+                    hasRailGeometry ->
+                        "Verified railway track corridor (${mappedRail!!.providerAttribution}). Road traffic does not apply."
+                    !railErrorReason.isNullOrBlank() ->
+                        "$railErrorReason Using 1.15x rail circuity for ETA; deviation monitoring disabled (UNAVAILABLE_GEOMETRY)."
+                    else ->
+                        "Verified railway track geometry unavailable (UNAVAILABLE_GEOMETRY). Using 1.15x rail circuity for ETA; deviation monitoring disabled."
                 },
                 providerName = if (hasRailGeometry) railProviderName else null,
                 providerProvenance = if (hasRailGeometry) mappedRail!!.providerAttribution else null,
@@ -555,8 +599,8 @@ class RoutingRepository(
             )
         )
 
-        // Only cache when at least one mapped geometry was resolved, so transient offline failures can recover on retry
-        if (hasRoadGeometry || hasRailGeometry) {
+        // Only cache in memory when at least one non-stale mapped geometry was resolved, so retries recover once online
+        if ((hasRoadGeometry && !roadFromStaleOfflineCache) || (hasRailGeometry && !railFromStaleOfflineCache)) {
             routeCache[cacheKey] = CachedRoute(timestamp = now, routes = routes)
         }
         emit(RouteSearchState.Success(routes = routes, selectedIndex = 0))
@@ -615,6 +659,68 @@ class RoutingRepository(
         } catch (_: RuntimeException) {
             // Pure-JVM unit tests run without Robolectric android.util.Log stubs
         }
+    }
+
+    private fun validatePersistedRoadRoute(
+        entity: com.example.data.model.PersistedRouteEntity,
+        originLat: Double,
+        originLon: Double,
+        destLat: Double,
+        destLon: Double
+    ): com.example.routing.VerifiedRoadRoute? {
+        if (entity.routeType != TransitMode.HIGHWAY_BUS.name) return null
+        if (entity.verificationStatus != RouteGeometryCodec.STATUS_VERIFIED_ROAD_ESTIMATE) return null
+        if (entity.distanceKm <= 0.0) return null
+        val pts = RouteGeometryCodec.deserialize(entity.geometryJson)
+        if (!hasValidCorridorEndpoints(pts, originLat, originLon, destLat, destLon, maxEndpointOffsetKm = 2.5)) {
+            return null
+        }
+        return com.example.routing.VerifiedRoadRoute(
+            distanceKm = entity.distanceKm,
+            durationMinutes = entity.durationMinutes,
+            polylinePoints = pts,
+            summary = entity.summary,
+            providerAttribution = entity.providerProvenance
+        )
+    }
+
+    private fun validatePersistedRailCorridor(
+        entity: com.example.data.model.PersistedRouteEntity,
+        originLat: Double,
+        originLon: Double,
+        destLat: Double,
+        destLon: Double
+    ): com.example.routing.VerifiedRailCorridor? {
+        if (entity.routeType != TransitMode.RAIL_CORRIDOR.name) return null
+        if (entity.verificationStatus != RouteGeometryCodec.STATUS_VERIFIED_RAIL_TRACK) return null
+        if (entity.distanceKm <= 0.0) return null
+        val pts = RouteGeometryCodec.deserialize(entity.geometryJson)
+        if (!hasValidCorridorEndpoints(pts, originLat, originLon, destLat, destLon, maxEndpointOffsetKm = 5.0)) {
+            return null
+        }
+        return com.example.routing.VerifiedRailCorridor(
+            distanceKm = entity.distanceKm,
+            durationMinutes = entity.durationMinutes,
+            polylinePoints = pts,
+            summary = entity.summary,
+            providerAttribution = entity.providerProvenance
+        )
+    }
+
+    private fun hasValidCorridorEndpoints(
+        pts: List<Pair<Double, Double>>,
+        originLat: Double,
+        originLon: Double,
+        destLat: Double,
+        destLon: Double,
+        maxEndpointOffsetKm: Double
+    ): Boolean {
+        if (pts.size < 2) return false
+        val start = pts.first()
+        val end = pts.last()
+        val startOffsetKm = GeoMath.calculateDistanceKm(originLat, originLon, start.first, start.second)
+        val endOffsetKm = GeoMath.calculateDistanceKm(destLat, destLon, end.first, end.second)
+        return startOffsetKm <= maxEndpointOffsetKm && endOffsetKm <= maxEndpointOffsetKm
     }
 
     private fun generateMilestoneLabels(destName: String): List<String> {

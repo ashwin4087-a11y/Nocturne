@@ -25,11 +25,30 @@ data class NominatimPlaceDto(
 
 @JsonClass(generateAdapter = true)
 data class NominatimAddressDto(
+    @param:Json(name = "road") val road: String? = null,
+    @param:Json(name = "pedestrian") val pedestrian: String? = null,
+    @param:Json(name = "neighbourhood") val neighbourhood: String? = null,
+    @param:Json(name = "suburb") val suburb: String? = null,
+    @param:Json(name = "quarter") val quarter: String? = null,
+    @param:Json(name = "city_district") val cityDistrict: String? = null,
+    @param:Json(name = "hamlet") val hamlet: String? = null,
+    @param:Json(name = "county") val county: String? = null,
     @param:Json(name = "city") val city: String? = null,
     @param:Json(name = "town") val town: String? = null,
     @param:Json(name = "village") val village: String? = null,
     @param:Json(name = "state") val state: String? = null,
+    @param:Json(name = "postcode") val postcode: String? = null,
     @param:Json(name = "country") val country: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class NominatimReverseDto(
+    @param:Json(name = "place_id") val placeId: Long? = null,
+    @param:Json(name = "display_name") val displayName: String? = null,
+    @param:Json(name = "name") val name: String? = null,
+    @param:Json(name = "lat") val lat: String? = null,
+    @param:Json(name = "lon") val lon: String? = null,
+    @param:Json(name = "address") val address: NominatimAddressDto? = null
 )
 
 interface NominatimApiService {
@@ -41,6 +60,16 @@ interface NominatimApiService {
         @Query("addressdetails") addressDetails: Int = 1,
         @Query("limit") limit: Int = 8
     ): Response<List<NominatimPlaceDto>>
+
+    @GET("reverse")
+    suspend fun reverseGeocode(
+        @Header("User-Agent") userAgent: String,
+        @Query("lat") lat: Double,
+        @Query("lon") lon: Double,
+        @Query("format") format: String = "jsonv2",
+        @Query("addressdetails") addressDetails: Int = 1,
+        @Query("zoom") zoom: Int = 18
+    ): Response<NominatimReverseDto>
 }
 
 object NominatimApiClient {

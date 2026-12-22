@@ -10,6 +10,7 @@ import kotlin.math.sin
 enum class MapTileLoadState {
     LOADING_STYLE,
     READY,
+    PARTIAL_OFFLINE,
     TILE_ERROR,
     MANUAL_RADAR
 }

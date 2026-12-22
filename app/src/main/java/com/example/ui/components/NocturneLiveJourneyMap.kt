@@ -216,7 +216,10 @@ fun NocturneLiveJourneyMap(
             )
 
             AnimatedVisibility(
-                visible = forceRadarCanvas || mapLoadError != null || tileLoadState == MapTileLoadState.LOADING_STYLE,
+                visible = forceRadarCanvas ||
+                    mapLoadError != null ||
+                    tileLoadState == MapTileLoadState.LOADING_STYLE ||
+                    tileLoadState == MapTileLoadState.PARTIAL_OFFLINE,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
@@ -231,10 +234,11 @@ fun NocturneLiveJourneyMap(
                         text = when {
                             forceRadarCanvas -> "Geometry radar view (no map tiles)"
                             mapLoadError != null -> "Map tiles offline · Geometry radar"
+                            tileLoadState == MapTileLoadState.PARTIAL_OFFLINE -> "Cached map tiles · Offline area partial"
                             else -> "Loading OpenStreetMap..."
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (mapLoadError != null) colors.warnText else colors.ink,
+                        color = if (mapLoadError != null || tileLoadState == MapTileLoadState.PARTIAL_OFFLINE) colors.warnText else colors.ink,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)

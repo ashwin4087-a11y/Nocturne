@@ -88,7 +88,7 @@ Get-FileHash dist\nocturne-v1.0\NOCTURNE-v1.0-release.apk -Algorithm SHA256
 
 ## 4. Artifact Status & Checksums
 
-- **Current Signed Production APK (`NOCTURNE-v1.0-release.apk`):** **Built, Signed & Verified (`2026-12-21`)** (`46,509,412` bytes, SHA-256 `A6AE944CA7F2756412E9202432D495EE677971F1F667083888720F0D39FECD76`). Stationary/UI/ticket/alarm physical QA passed on Samsung Galaxy S21 FE; **live moving-journey validation (`23 December 2026`) remains PENDING** before final release certification.
+- **Current Signed Production APK (`NOCTURNE-v1.0-release.apk`):** **Built, Signed & Verified (`2026-12-22`)** (`46,544,332` bytes, SHA-256 `AC09427E78BF7510D37B4409EBEA99B7E7DE7C62543E35D7931E04A143864AE3`). Stationary, UI, ticket OCR, alarm, and controlled Airplane Mode offline QA passed on Samsung Galaxy S21 FE; **live moving-journey validation (`23 December 2026`) remains PENDING** before final release certification.
 - **Verified Debug Test APK (`app\build\outputs\apk\debug\app-debug.apk`):** Available for local ADB QA only (signed with `debug.keystore`; never distribute externally). See `dist/nocturne-v1.0/CHECKSUMS.md` for exact file sizes and SHA-256 hashes.
 
 ---

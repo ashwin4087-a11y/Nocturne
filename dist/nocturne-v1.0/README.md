@@ -8,7 +8,7 @@ This folder contains the standalone private release package for NOCTURNE v1.0.
 
 | File | Purpose |
 |---|---|
-| `NOCTURNE-v1.0-release.apk` | Signed production APK (`46,509,412` bytes, Git-ignored) |
+| `NOCTURNE-v1.0-release.apk` | Signed production APK (`46,544,332` bytes, Git-ignored) |
 | `README.md` | Package overview and release status |
 | `VERSION_INFO.md` | Exact version, SDK, package ID, R8, and verified signing certificate metadata |
 | `CHECKSUMS.md` | SHA-256 checksum manifest and `apksigner` / `Get-FileHash` verification commands |

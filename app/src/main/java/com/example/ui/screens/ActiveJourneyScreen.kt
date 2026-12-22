@@ -75,10 +75,13 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.AnomalyType
 import com.example.data.model.ConfidenceLevel
 import com.example.data.model.DestinationSuggestion
+import com.example.data.model.HumanReadableLocation
 import com.example.data.model.JourneyEntity
+import com.example.data.model.LocationAddressStatus
 import com.example.data.model.PersistedRouteEntity
 import com.example.data.model.SimulationScenario
 import com.example.data.repository.ActiveRouteHolder
+import com.example.data.ticket.SavedTicketRecord
 import com.example.engine.GeoMath
 import com.example.map.HeadingSource
 import com.example.map.ResolvedVehicleHeading
@@ -115,6 +118,8 @@ fun ActiveJourneyScreen(
     persistedPolylinePoints: List<Pair<Double, Double>> = emptyList(),
     persistedRouteMeta: PersistedRouteEntity? = null,
     vehicleHeading: ResolvedVehicleHeading = ResolvedVehicleHeading(null, false, HeadingSource.NONE),
+    currentLocationAddress: HumanReadableLocation? = null,
+    savedTicket: SavedTicketRecord? = null,
     recoveryNotice: String? = null,
     isTrackingRunning: Boolean = true,
     hasLocationPermission: Boolean = true,
@@ -248,6 +253,15 @@ fun ActiveJourneyScreen(
             !hasKnownFix -> append(" · Acquiring GPS")
             journey.gpsStale -> append(" · GPS delayed")
         }
+    }
+
+    val currentLocationText = when {
+        currentLocationAddress != null && currentLocationAddress.status == LocationAddressStatus.LIVE_RESOLVED ->
+            currentLocationAddress.displayLine()
+        currentLocationAddress != null && currentLocationAddress.status == LocationAddressStatus.CACHED_LAST_KNOWN ->
+            "Last known: ${currentLocationAddress.displayLine()}"
+        hasKnownFix -> "Address unavailable offline"
+        else -> null
     }
 
     var isSheetExpanded by rememberSaveable { mutableStateOf(false) }
@@ -571,6 +585,29 @@ fun ActiveJourneyScreen(
 
                     NocturneHairlineDivider()
 
+                    if (!currentLocationText.isNullOrBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Current location",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.muted
+                            )
+                            Text(
+                                text = currentLocationText,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = if (currentLocationAddress?.status == LocationAddressStatus.CACHED_LAST_KNOWN) {
+                                    colors.warnText
+                                } else {
+                                    colors.ink
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("active_human_address_text")
+                            )
+                        }
+                        NocturneHairlineDivider()
+                    }
+
                     // Single Quiet Provenance & Ticket Summary Line
                     val routeBasisLabel = when {
                         journey.transportMode.equals("TRAIN", ignoreCase = true) && journey.routeDistanceSource == "MAPPED_ROUTE" ->
@@ -647,7 +684,7 @@ fun ActiveJourneyScreen(
                         )
                         if (onConfirmImportedTicket != null || onOpenTicketImport != null) {
                             NocturneButton(
-                                text = "Ticket",
+                                text = if (savedTicket != null) "Saved ticket" else "Ticket",
                                 onClick = {
                                     if (onOpenTicketImport != null) {
                                         onOpenTicketImport()
@@ -659,7 +696,7 @@ fun ActiveJourneyScreen(
                                 icon = Icons.Default.Add,
                                 minHeight = 48.dp,
                                 testTag = "smart_ticket_fab",
-                                modifier = Modifier.width(114.dp)
+                                modifier = Modifier.width(if (savedTicket != null) 142.dp else 114.dp)
                             )
                         }
                     }

@@ -86,11 +86,23 @@ class MainActivity : ComponentActivity() {
             persistedRouteDao = db.persistedRouteDao()
         )
         val settingsRepo = app?.userSettingsRepository ?: UserSettingsRepository(applicationContext)
+        val reverseRepo = app?.reverseLocationRepository
+            ?: com.example.data.repository.ReverseLocationRepository(
+                reverseGeocodingProvider = NominatimGeocodingProvider(),
+                cacheStore = com.example.data.repository.SharedPrefsReverseAddressCache(applicationContext)
+            )
+        val ticketStore = app?.savedTicketStore
+            ?: com.example.data.ticket.SharedPrefsSavedTicketStore(applicationContext)
+        val mapOfflineMgr = app?.mapOfflineCacheManager
+            ?: com.example.map.MapOfflineCacheManager(applicationContext)
         NocturneViewModel.Factory(
-            applicationContext,
-            journeyRepo,
-            settingsRepo,
-            routingRepo
+            context = applicationContext,
+            journeyRepo = journeyRepo,
+            settingsRepo = settingsRepo,
+            routingRepo = routingRepo,
+            reverseLocationRepo = reverseRepo,
+            savedTicketStore = ticketStore,
+            mapOfflineCacheManager = mapOfflineMgr
         )
     }
 
@@ -242,6 +254,9 @@ fun NocturneApp(
     val trackingRecoveryNotice by viewModel.trackingRecoveryNotice.collectAsState()
     val isTrackingRunning by viewModel.isTrackingServiceRunning.collectAsState()
     val ticketImportState by viewModel.ticketImportState.collectAsState()
+    val currentLocationAddress by viewModel.currentLocationAddress.collectAsState()
+    val savedTicketRecord by viewModel.savedTicketRecord.collectAsState()
+    val mapOfflineCacheStatus by viewModel.mapOfflineCacheStatus.collectAsState()
 
     val initialScreen = if (viewModel.isOnboardingCompleted()) {
         if (activeJourney != null) ScreenState.ACTIVE_JOURNEY else ScreenState.HOME
@@ -315,10 +330,13 @@ fun NocturneApp(
                 activeJourney = activeJourney,
                 journeyHistory = journeyHistory,
                 readinessItems = readinessItems,
+                currentLocationAddress = currentLocationAddress,
+                savedTicket = savedTicketRecord,
                 isTrackingRunning = isTrackingRunning,
                 hasLocationPermission = viewModel.hasLocationPermission(),
                 isExactAlarmPermitted = isExactAlarmPermitted,
                 defaultBufferMinutes = defaultBufferMinutes,
+                onRefreshLocationAddress = { viewModel.refreshCurrentLocationAddress(forceRefresh = true) },
                 onNavigateToPlan = { currentScreen = ScreenState.PLAN_DESTINATION },
                 onNavigateToActive = { currentScreen = ScreenState.ACTIVE_JOURNEY },
                 onNavigateToReadiness = { currentScreen = ScreenState.READINESS_CHECK },
@@ -361,6 +379,8 @@ fun NocturneApp(
                     persistedPolylinePoints = activeJourneyPolyline,
                     persistedRouteMeta = activeJourneyRouteMeta,
                     vehicleHeading = activeVehicleHeading,
+                    currentLocationAddress = currentLocationAddress,
+                    savedTicket = savedTicketRecord,
                     recoveryNotice = trackingRecoveryNotice,
                     isTrackingRunning = isTrackingRunning,
                     hasLocationPermission = viewModel.hasLocationPermission(),
@@ -391,10 +411,13 @@ fun NocturneApp(
                     activeJourney = null,
                     journeyHistory = journeyHistory,
                     readinessItems = readinessItems,
+                    currentLocationAddress = currentLocationAddress,
+                    savedTicket = savedTicketRecord,
                     isTrackingRunning = false,
                     hasLocationPermission = viewModel.hasLocationPermission(),
                     isExactAlarmPermitted = isExactAlarmPermitted,
                     defaultBufferMinutes = defaultBufferMinutes,
+                    onRefreshLocationAddress = { viewModel.refreshCurrentLocationAddress(forceRefresh = true) },
                     onNavigateToPlan = { currentScreen = ScreenState.PLAN_DESTINATION },
                     onNavigateToActive = { currentScreen = ScreenState.ACTIVE_JOURNEY },
                     onNavigateToReadiness = { currentScreen = ScreenState.READINESS_CHECK },
@@ -411,6 +434,9 @@ fun NocturneApp(
             BackHandler { currentScreen = ScreenState.HOME }
             ReadinessCheckScreen(
                 readinessItems = readinessItems,
+                mapCacheStatus = mapOfflineCacheStatus,
+                canPrefetchMap = activeJourney != null,
+                onPrefetchOfflineMap = { viewModel.prefetchOfflineMapCorridor() },
                 onRefresh = { viewModel.refreshReadiness() },
                 onBack = { currentScreen = ScreenState.HOME }
             )
@@ -439,6 +465,7 @@ fun NocturneApp(
     if (ticketImportState.isSheetOpen) {
         SmartTicketImportSheet(
             activeJourney = activeJourney,
+            savedTicket = savedTicketRecord,
             defaultBufferMinutes = defaultBufferMinutes,
             onLookupDestination = handleLookupTicketDestination,
             importState = ticketImportState,

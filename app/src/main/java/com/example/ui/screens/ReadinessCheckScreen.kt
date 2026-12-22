@@ -61,6 +61,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.ReadinessItem
+import com.example.map.MapCacheVerificationState
+import com.example.map.MapOfflineCacheStatus
 import com.example.ui.components.ActionRow
 import com.example.ui.components.NocturneButton
 import com.example.ui.components.NocturneHairlineDivider
@@ -77,6 +79,9 @@ fun ReadinessCheckScreen(
     readinessItems: List<ReadinessItem>,
     onRefresh: () -> Unit,
     onBack: () -> Unit,
+    mapCacheStatus: MapOfflineCacheStatus = MapOfflineCacheStatus(),
+    canPrefetchMap: Boolean = false,
+    onPrefetchOfflineMap: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = NocturneTheme.colors
@@ -144,11 +149,13 @@ fun ReadinessCheckScreen(
     }
 
     val requiredKeys = setOf("FINE_LOCATION", "NOTIFICATIONS", "GPS_HARDWARE")
-    val actionNeededItems = readinessItems.filter { !it.isReady }
+    val systemItems = readinessItems.filter { !it.key.startsWith("OFFLINE_") }
+    val offlineItems = readinessItems.filter { it.key.startsWith("OFFLINE_") }
+    val actionNeededItems = systemItems.filter { !it.isReady }
     val requiredNeeded = actionNeededItems.filter { it.key in requiredKeys }
     val recommendedNeeded = actionNeededItems.filter { it.key !in requiredKeys }
-    val readyItems = readinessItems.filter { it.isReady }
-    val fineReady = readinessItems.firstOrNull { it.key == "FINE_LOCATION" }?.isReady == true
+    val readyItems = systemItems.filter { it.isReady }
+    val fineReady = systemItems.firstOrNull { it.key == "FINE_LOCATION" }?.isReady == true
 
     NocturneScreenScaffoldBackground(modifier = modifier.fillMaxSize()) {
         Column(
@@ -367,6 +374,60 @@ fun ReadinessCheckScreen(
                                 }
                             }
                         )
+                    }
+                }
+
+                // Group 3.5: Offline & Pre-Departure Readiness (advisory — never blocks valid trips)
+                if (offlineItems.isNotEmpty()) {
+                    item {
+                        Spacer(modifier = Modifier.height(20.dp))
+                        SectionHeader(
+                            title = "Offline & pre-departure readiness",
+                            trailing = "${offlineItems.count { it.isReady }}/${offlineItems.size} ready"
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        NocturneHairlineDivider()
+                    }
+                    items(offlineItems, key = { "off_${it.key}" }) { item ->
+                        ActionRow(
+                            title = item.title,
+                            subtitle = item.explanation,
+                            trailing = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .background(
+                                                if (item.isReady) colors.ok else colors.muted.copy(alpha = 0.65f),
+                                                CircleShape
+                                            )
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (item.isReady) "Ready" else "Advisory",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (item.isReady) colors.okText else colors.muted
+                                    )
+                                }
+                            }
+                        )
+                    }
+                    if (canPrefetchMap) {
+                        item {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            NocturneButton(
+                                text = if (mapCacheStatus.state == MapCacheVerificationState.DOWNLOADING) {
+                                    "Caching bounded corridor tiles..."
+                                } else {
+                                    "Cache bounded map tiles for route"
+                                },
+                                enabled = mapCacheStatus.state != MapCacheVerificationState.DOWNLOADING,
+                                onClick = onPrefetchOfflineMap,
+                                isSecondary = true,
+                                minHeight = 48.dp,
+                                testTag = "prefetch_offline_map_button"
+                            )
+                        }
                     }
                 }
 

@@ -3,6 +3,7 @@ package com.example
 import com.example.data.remote.geocoding.NominatimAddressDto
 import com.example.data.remote.geocoding.NominatimApiService
 import com.example.data.remote.geocoding.NominatimPlaceDto
+import com.example.data.remote.geocoding.NominatimReverseDto
 import com.example.routing.NominatimGeocodingProvider
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
@@ -32,6 +33,15 @@ class NominatimGeocodingProviderTest {
             capturedUserAgents.add(userAgent)
             return handler(userAgent, query)
         }
+
+        override suspend fun reverseGeocode(
+            userAgent: String,
+            lat: Double,
+            lon: Double,
+            format: String,
+            addressDetails: Int,
+            zoom: Int
+        ): Response<NominatimReverseDto> = Response.success(NominatimReverseDto())
     }
 
     @Test

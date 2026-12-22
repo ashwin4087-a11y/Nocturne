@@ -18,7 +18,9 @@ import com.example.data.model.DestinationSearchState
 import com.example.data.model.DestinationSuggestion
 import com.example.data.model.DistanceSource
 import com.example.data.model.ExtractedTicket
+import com.example.data.model.HumanReadableLocation
 import com.example.data.model.JourneyEntity
+import com.example.data.model.LocationAddressStatus
 import com.example.data.model.PersistedRouteEntity
 import com.example.data.model.ReadinessItem
 import com.example.data.model.RouteOption
@@ -28,8 +30,13 @@ import com.example.data.model.ThemePreference
 import com.example.data.model.TransitMode
 import com.example.data.repository.ActiveRouteHolder
 import com.example.data.repository.JourneyRepository
+import com.example.data.repository.ReverseLocationRepository
 import com.example.data.repository.RoutingRepository
+import com.example.data.repository.SharedPrefsReverseAddressCache
 import com.example.data.repository.UserSettingsRepository
+import com.example.data.ticket.SavedTicketRecord
+import com.example.data.ticket.SavedTicketRepository
+import com.example.data.ticket.SharedPrefsSavedTicketStore
 import com.example.data.ticket.TicketImportManager
 import com.example.data.ticket.TicketImportResult
 import com.example.data.ticket.TicketImportSourceType
@@ -41,7 +48,11 @@ import com.example.location.FusedLocationProvider
 import com.example.location.LocationProvider
 import com.example.location.LocationProviderSource
 import com.example.map.LiveMapGeometry
+import com.example.map.MapCacheVerificationState
+import com.example.map.MapOfflineCacheManager
+import com.example.map.MapOfflineCacheStatus
 import com.example.map.ResolvedVehicleHeading
+import com.example.routing.NominatimGeocodingProvider
 import com.example.service.NocturneAlarmManager
 import com.example.service.NocturneTrackingService
 import kotlinx.coroutines.Dispatchers
@@ -88,7 +99,13 @@ class NocturneViewModel(
     private val journeyRepo: JourneyRepository,
     private val settingsRepo: UserSettingsRepository,
     private val routingRepo: RoutingRepository = RoutingRepository(),
-    private val customLocationProvider: LocationProvider? = null
+    private val customLocationProvider: LocationProvider? = null,
+    private val reverseLocationRepo: ReverseLocationRepository = ReverseLocationRepository(
+        reverseGeocodingProvider = NominatimGeocodingProvider(),
+        cacheStore = SharedPrefsReverseAddressCache(context)
+    ),
+    private val savedTicketStore: SavedTicketRepository = SharedPrefsSavedTicketStore(context),
+    private val mapOfflineCacheManager: MapOfflineCacheManager? = null
 ) : ViewModel() {
 
     private val resolvedLocationProvider: LocationProvider by lazy {
@@ -221,19 +238,91 @@ class NocturneViewModel(
     private val _ticketImportState = MutableStateFlow(TicketImportUiState())
     val ticketImportState: StateFlow<TicketImportUiState> = _ticketImportState.asStateFlow()
 
+    val currentLocationAddress: StateFlow<HumanReadableLocation?> = reverseLocationRepo.currentAddress
+
+    private val _savedTicketRecord = MutableStateFlow<SavedTicketRecord?>(savedTicketStore.getLatestTicket())
+    val savedTicketRecord: StateFlow<SavedTicketRecord?> = _savedTicketRecord.asStateFlow()
+
+    val mapOfflineCacheStatus: StateFlow<MapOfflineCacheStatus> =
+        mapOfflineCacheManager?.cacheStatus ?: MutableStateFlow(MapOfflineCacheStatus()).asStateFlow()
+
     val isTrackingServiceRunning: StateFlow<Boolean> = NocturneTrackingService.isTrackingActive
 
     private var searchJob: Job? = null
     private var originSearchJob: Job? = null
     private var routeJob: Job? = null
+    private var reverseGeoJob: Job? = null
     private var ticketImportJob: Job? = null
     private var ticketImportGeneration: Long = 0L
     private val startJourneyInProgress = AtomicBoolean(false)
 
     init {
+        mapOfflineCacheManager?.refreshVerifiedCoverageStatus()
         refreshReadiness()
         refreshRecentCachedPlaces()
         reconcileActiveJourneyOnAppOpen()
+        observeActiveJourneyForIndependentReverseGeocoding()
+        observeActiveJourneyForSavedTicket()
+    }
+
+    private fun observeActiveJourneyForIndependentReverseGeocoding() {
+        viewModelScope.launch {
+            activeJourney.collect { journey ->
+                if (journey != null) {
+                    val lat = journey.lastKnownLat
+                    val lon = journey.lastKnownLon
+                    if (lat != null && lon != null && GeoMath.isValidCoordinate(lat, lon) && journey.lastFixTimestamp > 0L) {
+                        reverseGeoJob?.cancel()
+                        reverseGeoJob = viewModelScope.launch {
+                            reverseLocationRepo.resolveForCoordinates(lat, lon, forceRefresh = false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeActiveJourneyForSavedTicket() {
+        viewModelScope.launch {
+            activeJourney.collect { journey ->
+                _savedTicketRecord.value = if (journey != null) {
+                    savedTicketStore.getTicketForJourney(journey.id) ?: savedTicketStore.getLatestTicket()
+                } else {
+                    savedTicketStore.getLatestTicket()
+                }
+            }
+        }
+    }
+
+    /**
+     * Requests an asynchronous reverse-geocode refresh of the device's current GPS position
+     * without affecting or blocking foreground GPS tracking.
+     */
+    fun refreshCurrentLocationAddress(forceRefresh: Boolean = false) {
+        if (!hasLocationPermission()) {
+            reverseLocationRepo.loadCachedOrUnavailable()
+            return
+        }
+        viewModelScope.launch {
+            val active = activeJourney.value
+            val lat = active?.lastKnownLat
+            val lon = active?.lastKnownLon
+            if (lat != null && lon != null && GeoMath.isValidCoordinate(lat, lon) && (active.lastFixTimestamp > 0L)) {
+                reverseLocationRepo.resolveForCoordinates(lat, lon, forceRefresh = forceRefresh)
+            } else {
+                val lastFixRes = resolvedLocationProvider.getLastKnownLocation(
+                    maxAgeMs = 15 * 60_000L,
+                    maxAccuracyMeters = 250f
+                )
+                val fix = lastFixRes.getOrNull()
+                if (fix != null) {
+                    reverseLocationRepo.resolveForCoordinates(fix.latitude, fix.longitude, forceRefresh = forceRefresh)
+                } else {
+                    reverseLocationRepo.loadCachedOrUnavailable()
+                }
+            }
+            refreshReadiness()
+        }
     }
 
     /**
@@ -433,16 +522,48 @@ class NocturneViewModel(
     }
 
     private fun applyCapturedOrigin(lat: Double, lon: Double, label: String) {
+        val existingReadable = currentLocationAddress.value?.takeIf { it.isUsableAddress() }
+        val initialLocality = when {
+            existingReadable != null && existingReadable.status == LocationAddressStatus.LIVE_RESOLVED ->
+                existingReadable.displayLine()
+            existingReadable != null ->
+                "Last known: ${existingReadable.primaryLabel}"
+            else -> "Resolving nearby street..."
+        }
         val origin = DestinationSuggestion(
             id = "gps_origin",
-            name = label,
-            locality = String.format("%.4f, %.4f", lat, lon),
+            name = existingReadable?.primaryLabel ?: label,
+            locality = initialLocality,
             lat = lat,
             lon = lon,
             category = "Device GPS",
             isLocalPreset = false
         )
         setOrigin(origin)
+
+        reverseGeoJob?.cancel()
+        reverseGeoJob = viewModelScope.launch {
+            val resolved = reverseLocationRepo.resolveForCoordinates(lat, lon, forceRefresh = true)
+            val currentOrigin = _selectedOrigin.value
+            if (currentOrigin?.id == "gps_origin") {
+                val updatedName = when (resolved.status) {
+                    LocationAddressStatus.LIVE_RESOLVED -> resolved.primaryLabel
+                    LocationAddressStatus.CACHED_LAST_KNOWN -> resolved.primaryLabel
+                    else -> label
+                }
+                val updatedLocality = when (resolved.status) {
+                    LocationAddressStatus.LIVE_RESOLVED ->
+                        resolved.secondaryLabel.ifBlank { "Current location" }
+                    LocationAddressStatus.CACHED_LAST_KNOWN ->
+                        "Last known: ${resolved.secondaryLabel.ifBlank { resolved.primaryLabel }}"
+                    else -> "Address unavailable offline"
+                }
+                _selectedOrigin.value = currentOrigin.copy(
+                    name = updatedName,
+                    locality = updatedLocality
+                )
+            }
+        }
     }
 
     fun selectDestination(
@@ -655,8 +776,114 @@ class NocturneViewModel(
             )
         )
 
+        // 7. Offline Pre-Departure & Resource Readiness (advisory — never blocks valid trips)
+        val active = activeJourney.value
+        val plannedDest = _selectedDestination.value
+        val hasDestCoords = (active != null && GeoMath.isValidCoordinate(active.destinationLat, active.destinationLon)) ||
+            (plannedDest != null && GeoMath.isValidCoordinate(plannedDest.lat, plannedDest.lon))
+        list.add(
+            ReadinessItem(
+                key = "OFFLINE_DESTINATION",
+                title = "Destination Coordinates & Cache",
+                explanation = when {
+                    active != null -> "Active destination '${active.destinationName}' persisted locally in Room."
+                    plannedDest != null -> "'${plannedDest.name}' selected with verified offline coordinates."
+                    _recentCachedPlaces.value.isNotEmpty() -> "${_recentCachedPlaces.value.size} place(s) and curated transit hubs available offline."
+                    else -> "Curated transit hubs ready offline; search or enter destination coordinates before departure."
+                },
+                isReady = hasDestCoords || _recentCachedPlaces.value.isNotEmpty(),
+                isOptional = true
+            )
+        )
+
+        val selectedRouteOpt = _selectedRoute.value
+        val hasPersistedRoute = (active?.routeDistanceSource == "MAPPED_ROUTE") ||
+            (selectedRouteOpt?.distanceSource == DistanceSource.MAPPED_ROUTE && selectedRouteOpt.polylinePoints.size >= 2)
+        list.add(
+            ReadinessItem(
+                key = "OFFLINE_ROUTE_GEOMETRY",
+                title = "Offline Route Corridor Geometry",
+                explanation = when {
+                    active != null && active.routeDistanceSource == "MAPPED_ROUTE" ->
+                        "Verified route geometry persisted locally for offline ETA and deviation monitoring."
+                    selectedRouteOpt?.distanceSource == DistanceSource.MAPPED_ROUTE ->
+                        "${selectedRouteOpt.mode.label} polyline ready locally (${selectedRouteOpt.polylinePoints.size} pts)."
+                    active != null ->
+                        "UNAVAILABLE_GEOMETRY — offline ETA uses ${active.routeCircuityFactor}x circuity; deviation monitoring disabled."
+                    else ->
+                        "Select an origin + destination online once to persist OSRM/OSM route geometry before boarding."
+                },
+                isReady = hasPersistedRoute,
+                isOptional = true
+            )
+        )
+
+        mapOfflineCacheManager?.refreshVerifiedCoverageStatus()
+        val mapStatus = mapOfflineCacheManager?.cacheStatus?.value
+        val mapCachedReady = mapStatus?.state == MapCacheVerificationState.CACHED_COMPLETE
+        list.add(
+            ReadinessItem(
+                key = "OFFLINE_MAP_TILES",
+                title = "Offline Vector Map Coverage",
+                explanation = mapStatus?.summary
+                    ?: "OpenStreetMap vector tiles are not pre-cached; Geometry Radar handles offline map fallback.",
+                isReady = mapCachedReady,
+                isOptional = true
+            )
+        )
+
+        val currentTicket = _savedTicketRecord.value
+        val hasSavedTicket = currentTicket != null || !active?.ticketPnr.isNullOrBlank()
+        list.add(
+            ReadinessItem(
+                key = "OFFLINE_SAVED_TICKET",
+                title = "Imported Ticket Access Offline",
+                explanation = when {
+                    currentTicket != null ->
+                        "Ticket for ${currentTicket.destinationName}${currentTicket.pnr?.let { " (#$it)" } ?: ""} saved locally offline."
+                    !active?.ticketPnr.isNullOrBlank() ->
+                        "Ticket #${active?.ticketPnr} linked to active journey offline."
+                    else ->
+                        "No imported ticket saved yet — on-device PDF/image/SMS import works offline anytime."
+                },
+                isReady = hasSavedTicket,
+                isOptional = true
+            )
+        )
+
+        val addr = currentLocationAddress.value
+        val hasReadableAddr = addr?.isUsableAddress() == true
+        list.add(
+            ReadinessItem(
+                key = "OFFLINE_CURRENT_ADDRESS",
+                title = "Current Location Address Cache",
+                explanation = when {
+                    addr != null && addr.status == LocationAddressStatus.LIVE_RESOLVED ->
+                        "Resolved: ${addr.displayLine()}"
+                    addr != null && addr.status == LocationAddressStatus.CACHED_LAST_KNOWN ->
+                        "Last known: ${addr.displayLine()} (offline fallback active)"
+                    else ->
+                        "Address unavailable yet — live GPS tracking and ETA still operate completely offline."
+                },
+                isReady = hasReadableAddr,
+                isOptional = true
+            )
+        )
+
         _readinessState.value = list
         _isExactAlarmPermitted.value = exactAlarmGranted
+    }
+
+    fun prefetchOfflineMapCorridor() {
+        val mgr = mapOfflineCacheManager ?: return
+        val active = activeJourney.value
+        val plannedDest = _selectedDestination.value
+        val destLat = active?.destinationLat ?: plannedDest?.lat ?: return
+        val destLon = active?.destinationLon ?: plannedDest?.lon ?: return
+        val origLat = _selectedOrigin.value?.lat ?: activeJourneyPolyline.value.firstOrNull()?.first ?: active?.lastKnownLat
+        val origLon = _selectedOrigin.value?.lon ?: activeJourneyPolyline.value.firstOrNull()?.second ?: active?.lastKnownLon
+        val isDark = settingsRepo.themeFlow.value != ThemePreference.LIGHT
+        mgr.prefetchBoundedJourneyRegions(origLat, origLon, destLat, destLon, isDark)
     }
 
     fun startJourney(
@@ -742,6 +969,40 @@ class NocturneViewModel(
                         destLat = destinationLat,
                         destLon = destinationLon
                     )
+                    val isDarkPref = settingsRepo.themeFlow.value != ThemePreference.LIGHT
+                    mapOfflineCacheManager?.prefetchBoundedJourneyRegions(
+                        originLat = _selectedOrigin.value?.lat ?: preservedRoute.polylinePoints.firstOrNull()?.first,
+                        originLon = _selectedOrigin.value?.lon ?: preservedRoute.polylinePoints.firstOrNull()?.second,
+                        destLat = destinationLat,
+                        destLon = destinationLon,
+                        isDarkTheme = isDarkPref
+                    )
+                } else if (_selectedOrigin.value != null || GeoMath.isValidCoordinate(destinationLat, destinationLon)) {
+                    val isDarkPref = settingsRepo.themeFlow.value != ThemePreference.LIGHT
+                    mapOfflineCacheManager?.prefetchBoundedJourneyRegions(
+                        originLat = _selectedOrigin.value?.lat,
+                        originLon = _selectedOrigin.value?.lon,
+                        destLat = destinationLat,
+                        destLon = destinationLon,
+                        isDarkTheme = isDarkPref
+                    )
+                }
+
+                val pendingDraft = _ticketImportState.value.extractedTicket
+                if (pendingDraft != null || !ticketPnr.isNullOrBlank() || scheduledArrivalTimestamp != null) {
+                    val ticketRec = SharedPrefsSavedTicketStore.fromConfirmedFields(
+                        journeyId = journeyId,
+                        destinationName = destinationName.trim(),
+                        originName = resolvedOriginName,
+                        transportMode = effectiveTransportMode,
+                        pnr = ticketPnr,
+                        scheduledArrivalEpochMs = scheduledArrivalTimestamp,
+                        wakeUpBufferMinutes = wakeUpBufferMinutes,
+                        draft = pendingDraft,
+                        confirmedAtMs = System.currentTimeMillis()
+                    )
+                    savedTicketStore.saveTicketForJourney(ticketRec)
+                    _savedTicketRecord.value = ticketRec
                 }
 
                 val serviceIntent = Intent(context, NocturneTrackingService::class.java).apply {
@@ -821,6 +1082,10 @@ class NocturneViewModel(
     fun clearHistory() {
         viewModelScope.launch {
             journeyRepo.clearHistory()
+            reverseLocationRepo.clearHistory()
+            savedTicketStore.clearAll()
+            _savedTicketRecord.value = null
+            refreshReadiness()
         }
     }
 
@@ -1022,11 +1287,25 @@ class NocturneViewModel(
         private val context: Context,
         private val journeyRepo: JourneyRepository,
         private val settingsRepo: UserSettingsRepository,
-        private val routingRepo: RoutingRepository = RoutingRepository()
+        private val routingRepo: RoutingRepository = RoutingRepository(),
+        private val reverseLocationRepo: ReverseLocationRepository = ReverseLocationRepository(
+            reverseGeocodingProvider = NominatimGeocodingProvider(),
+            cacheStore = SharedPrefsReverseAddressCache(context)
+        ),
+        private val savedTicketStore: SavedTicketRepository = SharedPrefsSavedTicketStore(context),
+        private val mapOfflineCacheManager: MapOfflineCacheManager? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return NocturneViewModel(context, journeyRepo, settingsRepo, routingRepo) as T
+            return NocturneViewModel(
+                context = context,
+                journeyRepo = journeyRepo,
+                settingsRepo = settingsRepo,
+                routingRepo = routingRepo,
+                reverseLocationRepo = reverseLocationRepo,
+                savedTicketStore = savedTicketStore,
+                mapOfflineCacheManager = mapOfflineCacheManager
+            ) as T
         }
     }
 }
