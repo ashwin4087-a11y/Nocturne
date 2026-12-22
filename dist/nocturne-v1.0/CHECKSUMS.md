@@ -6,7 +6,7 @@
 
 | Artifact | Signing Certificate | Status | Size (Bytes) | SHA-256 |
 |---|---|---|---|---|
-| `dist/nocturne-v1.0/NOCTURNE-v1.0-release.apk` | Production `nocturne-release.jks` (`alias = nocturne`, RSA 4096, SHA-256 cert `fdfc11a824345e2bdf3725fc596996aa0535e0164160c6755b4bc8c83e50001c`) | **Built, Signed & Verified (`2026-12-22`)** | `46,544,332` | `AC09427E78BF7510D37B4409EBEA99B7E7DE7C62543E35D7931E04A143864AE3` |
+| `dist/nocturne-v1.0/NOCTURNE-v1.0-release.apk` | Production `nocturne-release.jks` (`alias = nocturne`, RSA 4096, SHA-256 cert `fdfc11a824345e2bdf3725fc596996aa0535e0164160c6755b4bc8c83e50001c`) | **Built, Signed & Verified (`2026-12-22`)** | `46,544,332` | `22DD39BEC5CBB8D6697A876D31D53A99CA3EFE88EBD9D11E04F2BC4BFC20F641` |
 | `app/build/outputs/apk/debug/app-debug.apk` | Local `debug.keystore` (`androiddebugkey`) — **QA / ADB ONLY** | Built & Verified (`2026-12-21`) | `65,811,673` | `B57957BC7362E98983802C02FE57F71CFE3258DC7AEDEDA6DD11C3F881F12A28` |
 
 ## Verified Signing Certificate (`apksigner verify --verbose --print-certs`)

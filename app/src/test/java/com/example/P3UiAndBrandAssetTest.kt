@@ -385,4 +385,54 @@ class P3UiAndBrandAssetTest {
         composeRule.onNodeWithTag("terminate_journey_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("test_alarm_button").assertDoesNotExist()
     }
+
+    @Test
+    fun `HomeScreen links Pre-Flight Readiness instrument icon and card across pending and ready states`() {
+        val allReady = listOf(
+            ReadinessItem("FINE_LOCATION", "Precise Location", "Ready", isReady = true),
+            ReadinessItem("NOTIFICATIONS", "Notification Delivery", "Ready", isReady = true),
+            ReadinessItem("OFFLINE_ROUTE_CACHE", "Offline Route", "Ready", isReady = true, isOptional = true)
+        )
+        composeRule.setContent {
+            MyApplicationTheme(darkTheme = true) {
+                HomeScreen(
+                    activeJourney = null,
+                    journeyHistory = emptyList(),
+                    readinessItems = allReady,
+                    onNavigateToPlan = {},
+                    onNavigateToActive = {},
+                    onNavigateToReadiness = {},
+                    onNavigateToSettings = {},
+                    onEndJourney = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("Pre-Flight Readiness Checklist").assertIsDisplayed()
+        composeRule.onNodeWithTag("readiness_check_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_readiness_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("Pre-flight systems ready").assertIsDisplayed()
+        composeRule.onNodeWithText("Inspect →").assertIsDisplayed()
+    }
+
+    @Test
+    fun `AlarmWakeScreen renders calm arrival dial without noisy seconds readout while ringing`() {
+        composeRule.setContent {
+            MyApplicationTheme(darkTheme = false) {
+                com.example.ui.AlarmWakeScreen(
+                    destinationName = "Tirunelveli Junction",
+                    etaMinutes = 14,
+                    distanceKm = 9.2,
+                    originName = "Tambaram",
+                    onDismissAndEnd = {},
+                    onKeepTracking = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Approaching destination").assertIsDisplayed()
+        composeRule.onNodeWithText("14").assertIsDisplayed()
+        composeRule.onNodeWithText("9.2 km · ~", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("alarm_slide_to_complete").assertIsDisplayed()
+    }
 }

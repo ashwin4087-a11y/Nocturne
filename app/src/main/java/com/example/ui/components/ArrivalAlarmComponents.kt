@@ -1,7 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -11,7 +11,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -57,7 +56,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -111,19 +109,19 @@ fun ApproachRadarDial(
     val accentPrimary by animateColorAsState(
         targetValue = when (alertState) {
             AlarmScreenState.COMPLETED -> colors.ok
-            AlarmScreenState.TRACKING -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
-            AlarmScreenState.SNOOZED -> if (isDark) Color(0xFF818CF8) else Color(0xFF4F46E5)
+            AlarmScreenState.TRACKING -> colors.accent
+            AlarmScreenState.SNOOZED -> colors.accent
             AlarmScreenState.RINGING -> if (isUrgent) colors.danger else colors.warn
         },
-        animationSpec = tween(300),
+        animationSpec = tween(350),
         label = "dialAccentPrimary"
     )
 
     val accentSecondary = when (alertState) {
-        AlarmScreenState.COMPLETED -> Color(0xFF83C9A2)
-        AlarmScreenState.TRACKING -> Color(0xFF7DD3FC)
-        AlarmScreenState.SNOOZED -> Color(0xFFA5B4FC)
-        AlarmScreenState.RINGING -> if (isUrgent) Color(0xFFFF9B8C) else Color(0xFFFDE08D)
+        AlarmScreenState.COMPLETED -> colors.okText.copy(alpha = 0.78f)
+        AlarmScreenState.TRACKING -> colors.accent.copy(alpha = 0.72f)
+        AlarmScreenState.SNOOZED -> colors.accent.copy(alpha = 0.72f)
+        AlarmScreenState.RINGING -> accentPrimary.copy(alpha = 0.72f)
     }
 
     val clampedEta = (etaMinutes + etaSeconds / 60f).coerceIn(0f, 25f)
@@ -138,33 +136,15 @@ fun ApproachRadarDial(
         label = "approachProgress"
     )
 
-    val infiniteTransition = rememberInfiniteTransition(label = "radarAnim")
-    val sweepAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sweepAngle"
-    )
-    val ripple1 by infiniteTransition.animateFloat(
+    val infiniteTransition = rememberInfiniteTransition(label = "calmPulseAnim")
+    val calmBreath by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
+            animation = tween(durationMillis = 3600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
         ),
-        label = "ripple1"
-    )
-    val ripple2 by infiniteTransition.animateFloat(
-        initialValue = 0.5f,
-        targetValue = 1.5f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ripple2"
+        label = "calmBreath"
     )
 
     val snoozeMin = (snoozeSecondsLeft / 60).coerceAtLeast(0)
@@ -181,7 +161,6 @@ fun ApproachRadarDial(
         distanceKm < 1.0 -> "${(distanceKm * 1000).roundToInt()} m"
         else -> String.format(Locale.US, "%.1f km", distanceKm)
     }
-    val secStr = "%02d".format(Locale.US, etaSeconds.coerceIn(0, 59))
 
     Box(
         modifier = modifier
@@ -203,53 +182,58 @@ fun ApproachRadarDial(
             val scale = w / 240f
             val mainRadius = 96f * scale
 
-            // Ambient atmospheric luminous halo
+            // Whisper-subtle ambient halo — calm orientation without harsh color glare
+            val ambientAlpha = when {
+                alertState == AlarmScreenState.RINGING && !reduceMotion ->
+                    (if (isUrgent) 0.08f else 0.06f) + 0.04f * calmBreath
+                alertState == AlarmScreenState.RINGING ->
+                    if (isUrgent) 0.09f else 0.07f
+                else -> 0.04f
+            }
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        accentPrimary.copy(alpha = if (alertState == AlarmScreenState.RINGING) 0.22f else 0.12f),
+                        accentPrimary.copy(alpha = ambientAlpha),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
-                    radius = 114f * scale
+                    radius = 112f * scale
                 ),
-                radius = 114f * scale,
+                radius = 112f * scale,
                 center = Offset(cx, cy)
             )
 
-            // Expanding acoustic wake rings during active ringing
+            // Single slow breathing outer cadence hairline during active wake alert
             if (alertState == AlarmScreenState.RINGING && !reduceMotion) {
-                listOf(ripple1, ripple2 % 1f).forEach { t ->
-                    val rScale = 0.84f + 0.36f * t
-                    val alpha = if (t < 0.7f) 0.45f * (1f - t / 0.9f) else 0.14f * (1f - t) / 0.3f
-                    drawCircle(
-                        color = accentPrimary.copy(alpha = alpha.coerceIn(0f, 0.5f)),
-                        radius = mainRadius * rScale,
-                        center = Offset(cx, cy),
-                        style = Stroke(width = 1.5f * scale)
-                    )
-                }
+                val breathAlpha = (0.06f + 0.12f * calmBreath)
+                val breathRadius = (103.5f + 4.5f * calmBreath) * scale
+                drawCircle(
+                    color = accentPrimary.copy(alpha = breathAlpha),
+                    radius = breathRadius,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.1f * scale)
+                )
             }
 
-            // Outer chamfer ring
-            val bezelStroke = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF0F172A).copy(alpha = 0.09f)
+            // Outer chamfer hairline bezel
+            val bezelStroke = if (isDark) Color.White.copy(alpha = 0.06f) else colors.border.copy(alpha = 0.75f)
             drawCircle(
                 color = bezelStroke,
-                radius = 112f * scale,
+                radius = 110f * scale,
                 center = Offset(cx, cy),
                 style = Stroke(width = 1f * scale)
             )
 
-            // Recessed optical dial face
+            // Matte Swiss chronometer dial face
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = if (isDark) {
-                        listOf(Color(0xFF15243A).copy(alpha = 0.72f), Color(0xFF0A1424).copy(alpha = 0.92f))
+                        listOf(colors.surface.copy(alpha = 0.78f), colors.bg.copy(alpha = 0.96f))
                     } else {
-                        listOf(Color.White.copy(alpha = 0.95f), Color(0xFFE7EEF6).copy(alpha = 0.82f))
+                        listOf(colors.surface, colors.surfaceSubtle.copy(alpha = 0.72f))
                     },
-                    center = Offset(cx, cy * 0.55f),
-                    radius = 105f * scale
+                    center = Offset(cx, cy * 0.65f),
+                    radius = 104f * scale
                 ),
                 radius = 89f * scale,
                 center = Offset(cx, cy)
@@ -261,54 +245,23 @@ fun ApproachRadarDial(
                 style = Stroke(width = 1f * scale)
             )
 
-            // Sweeping radar wedge during ringing or live tracking
-            if (!reduceMotion && (alertState == AlarmScreenState.RINGING || alertState == AlarmScreenState.TRACKING)) {
-                rotate(degrees = sweepAngle, pivot = Offset(cx, cy)) {
-                    val sweepRadius = 88f * scale
-                    val wedge = Path().apply {
-                        moveTo(cx, cy)
-                        lineTo(cx, cy - sweepRadius)
-                        arcTo(
-                            rect = Size(sweepRadius * 2, sweepRadius * 2).let { s ->
-                                androidx.compose.ui.geometry.Rect(
-                                    Offset(cx - sweepRadius, cy - sweepRadius),
-                                    s
-                                )
-                            },
-                            startAngleDegrees = -90f,
-                            sweepAngleDegrees = 56f,
-                            forceMoveTo = false
-                        )
-                        close()
-                    }
-                    drawPath(
-                        path = wedge,
-                        brush = Brush.linearGradient(
-                            colors = listOf(accentPrimary.copy(alpha = 0.24f), Color.Transparent),
-                            start = Offset(cx, cy - sweepRadius),
-                            end = Offset(cx + sweepRadius, cy)
-                        )
-                    )
-                }
-            }
-
-            // 60 Swiss Chronometer radial calibration ticks
-            val majorTick = if (isDark) Color(0xFFE2E8F0).copy(alpha = 0.58f) else Color(0xFF0F172A).copy(alpha = 0.45f)
-            val minorTick = if (isDark) Color(0xFF94A3B8).copy(alpha = 0.24f) else Color(0xFF0F172A).copy(alpha = 0.14f)
+            // 60 Swiss Chronometer radial calibration ticks (softened for night comfort)
+            val majorTick = colors.muted.copy(alpha = if (isDark) 0.42f else 0.48f)
+            val minorTick = colors.muted.copy(alpha = if (isDark) 0.14f else 0.18f)
             val outerTickR = 86f * scale
             for (idx in 0 until 60) {
                 val deg = idx * 6f - 90f
                 val rad = deg * (PI / 180.0)
                 val isCardinal = idx % 15 == 0
                 val isFive = idx % 5 == 0
-                val innerR = (if (isCardinal) 75f else if (isFive) 78.5f else 82f) * scale
+                val innerR = (if (isCardinal) 76f else if (isFive) 79f else 82.5f) * scale
                 val isLit = (idx / 60f) <= approachProgress && alertState != AlarmScreenState.SNOOZED
                 val tickColor = when {
-                    isLit && isFive -> accentPrimary.copy(alpha = 0.9f)
+                    isLit && isFive -> accentPrimary.copy(alpha = 0.72f)
                     isCardinal -> majorTick
                     else -> minorTick
                 }
-                val strokeW = (if (isCardinal) 1.75f else if (isFive) 1.25f else 0.85f) * scale
+                val strokeW = (if (isCardinal) 1.55f else if (isFive) 1.15f else 0.8f) * scale
                 drawLine(
                     color = tickColor,
                     start = Offset(cx + (innerR * cos(rad)).toFloat(), cy + (innerR * sin(rad)).toFloat()),
@@ -319,15 +272,15 @@ fun ApproachRadarDial(
             }
 
             // Main recessed arc groove
-            val trackColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF0F172A).copy(alpha = 0.08f)
+            val trackColor = if (isDark) Color.White.copy(alpha = 0.06f) else colors.border.copy(alpha = 0.65f)
             drawCircle(
                 color = trackColor,
                 radius = mainRadius,
                 center = Offset(cx, cy),
-                style = Stroke(width = 6.5f * scale)
+                style = Stroke(width = 4.5f * scale)
             )
 
-            // Luminous progress arc
+            // Refined calibration progress arc
             drawArc(
                 brush = Brush.linearGradient(listOf(accentSecondary, accentPrimary)),
                 startAngle = -90f,
@@ -335,40 +288,35 @@ fun ApproachRadarDial(
                 useCenter = false,
                 topLeft = Offset(cx - mainRadius, cy - mainRadius),
                 size = Size(mainRadius * 2, mainRadius * 2),
-                style = Stroke(width = 6.5f * scale, cap = StrokeCap.Round)
+                style = Stroke(width = 4.5f * scale, cap = StrokeCap.Round)
             )
 
-            // Moving arrival beacon at arc tip
+            // Clean machined arrival pip at arc tip (no noisy blur smudge)
             if (alertState != AlarmScreenState.COMPLETED) {
                 val tipRad = (approachProgress * 360f - 90f) * (PI / 180.0)
                 val bx = cx + (mainRadius * cos(tipRad)).toFloat()
                 val by = cy + (mainRadius * sin(tipRad)).toFloat()
                 drawCircle(
-                    color = accentPrimary.copy(alpha = 0.25f),
-                    radius = 9f * scale,
+                    color = if (isDark) colors.bg else colors.surface,
+                    radius = 4.2f * scale,
                     center = Offset(bx, by)
                 )
                 drawCircle(
-                    color = if (isDark) Color(0xFF0A1522) else Color.White,
-                    radius = 4.5f * scale,
-                    center = Offset(bx, by)
-                )
-                drawCircle(
-                    color = accentSecondary,
-                    radius = 4.5f * scale,
+                    color = accentPrimary,
+                    radius = 4.2f * scale,
                     center = Offset(bx, by),
-                    style = Stroke(width = 2.4f * scale)
+                    style = Stroke(width = 2.1f * scale)
                 )
             }
 
-            // 12-o'clock destination target triangle
+            // 12-o'clock destination zenith marker
             val tri = Path().apply {
-                moveTo(cx, 16f * scale)
-                lineTo(cx - 3.6f * scale, 10f * scale)
-                lineTo(cx + 3.6f * scale, 10f * scale)
+                moveTo(cx, 16.5f * scale)
+                lineTo(cx - 3.2f * scale, 11f * scale)
+                lineTo(cx + 3.2f * scale, 11f * scale)
                 close()
             }
-            drawPath(tri, color = accentPrimary.copy(alpha = 0.9f))
+            drawPath(tri, color = accentPrimary.copy(alpha = 0.85f))
         }
 
         // Center Sculptural Telemetry Readout
@@ -376,26 +324,17 @@ fun ApproachRadarDial(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(horizontal = 24.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(accentPrimary.copy(alpha = 0.14f))
-                    .border(1.dp, accentPrimary.copy(alpha = 0.34f), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = when (alertState) {
-                        AlarmScreenState.RINGING -> Icons.Default.NotificationsActive
-                        AlarmScreenState.SNOOZED -> Icons.Default.Schedule
-                        AlarmScreenState.TRACKING -> Icons.Default.Navigation
-                        AlarmScreenState.COMPLETED -> Icons.Default.Check
-                    },
-                    contentDescription = null,
-                    tint = accentPrimary,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
+            Icon(
+                imageVector = when (alertState) {
+                    AlarmScreenState.RINGING -> Icons.Default.NotificationsActive
+                    AlarmScreenState.SNOOZED -> Icons.Default.Schedule
+                    AlarmScreenState.TRACKING -> Icons.Default.Navigation
+                    AlarmScreenState.COMPLETED -> Icons.Default.Check
+                },
+                contentDescription = null,
+                tint = accentPrimary.copy(alpha = 0.9f),
+                modifier = Modifier.size(18.dp)
+            )
 
             Spacer(modifier = Modifier.height(6.dp))
 
@@ -449,26 +388,17 @@ fun ApproachRadarDial(
                             ),
                             color = colors.ink
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Column(
-                            horizontalAlignment = Alignment.Start,
-                            modifier = Modifier.padding(bottom = 8.dp)
-                        ) {
-                            Text(
-                                text = "min",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = accentPrimary
-                            )
-                            Text(
-                                text = ":$secStr",
-                                style = NocturneNumericTypography.metricCaption.copy(fontSize = 10.sp),
-                                color = colors.muted
-                            )
-                        }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "min",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = accentPrimary,
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "$formattedDist · $arrivalClock",
+                        text = "$formattedDist · ~$arrivalClock",
                         style = NocturneNumericTypography.metricCaption,
                         color = colors.muted
                     )
@@ -494,11 +424,11 @@ fun TrackHorizonBeam(
         else -> 0.45f
     }
 
-    val trackColor = colors.border.copy(alpha = 0.6f)
+    val trackColor = colors.border.copy(alpha = 0.55f)
     val accentColor = when {
         alertState == AlarmScreenState.COMPLETED -> colors.ok
-        isUrgent -> colors.danger
-        else -> colors.warn
+        isUrgent -> colors.danger.copy(alpha = 0.85f)
+        else -> colors.accent
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -534,14 +464,14 @@ fun TrackHorizonBeam(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(2.dp)
+                    .height(1.5.dp)
                     .clip(CircleShape)
                     .background(trackColor)
             )
             Box(
                 modifier = Modifier
                     .fillMaxWidth(effectivePercent)
-                    .height(2.5.dp)
+                    .height(2.dp)
                     .clip(CircleShape)
                     .background(accentColor)
             )
@@ -617,15 +547,13 @@ fun SlideToCompleteBar(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(56.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(
-                if (isUrgent) colors.dangerBg else colors.surfaceSubtle
-            )
+            .height(54.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surfaceSubtle)
             .border(
                 1.dp,
-                if (isUrgent) colors.danger.copy(alpha = 0.4f) else colors.border,
-                RoundedCornerShape(16.dp)
+                if (isUrgent) colors.danger.copy(alpha = 0.32f) else colors.border,
+                RoundedCornerShape(14.dp)
             )
             .testTag(testTag)
             .semantics {
@@ -640,7 +568,7 @@ fun SlideToCompleteBar(
                 }
             }
     ) {
-        val handleSizePx = with(density) { 48.dp.toPx() }
+        val handleSizePx = with(density) { 46.dp.toPx() }
         val paddingPx = with(density) { 4.dp.toPx() }
         val maxDragPx = max(1f, with(density) { maxWidth.toPx() } - handleSizePx - paddingPx * 2)
         val animatedDragPx by animateFloatAsState(
@@ -651,9 +579,9 @@ fun SlideToCompleteBar(
         val progress = (animatedDragPx / maxDragPx).coerceIn(0f, 1f)
         val atThreshold = progress >= 0.78f
 
-        val trailColor = if (atThreshold) colors.ok else colors.danger
+        val trailColor = if (atThreshold) colors.ok else colors.accent
 
-        // Progress trail highlight
+        // Calm horizontal progress highlight
         if (progress > 0.02f) {
             Box(
                 modifier = Modifier
@@ -661,17 +589,17 @@ fun SlideToCompleteBar(
                     .width(with(density) { (animatedDragPx + handleSizePx + paddingPx).toDp() })
                     .background(
                         Brush.horizontalGradient(
-                            colors = listOf(trailColor.copy(alpha = 0.16f), trailColor.copy(alpha = 0.42f))
+                            colors = listOf(trailColor.copy(alpha = 0.10f), trailColor.copy(alpha = 0.24f))
                         )
                     )
             )
         }
 
-        // Centered instructional prompt + flowing directional guide chevrons
+        // Centered instructional prompt + understated directional guide chevrons
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 62.dp, end = 14.dp),
+                .padding(start = 60.dp, end = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -689,7 +617,7 @@ fun SlideToCompleteBar(
                 },
                 modifier = Modifier
                     .weight(1f)
-                    .alpha(if (atThreshold) 1f else max(0.25f, 1f - progress * 1.15f))
+                    .alpha(if (atThreshold) 1f else max(0.30f, 1f - progress * 1.15f))
             )
 
             if (!atThreshold) {
@@ -701,7 +629,7 @@ fun SlideToCompleteBar(
                         Icon(
                             imageVector = Icons.Default.ChevronRight,
                             contentDescription = null,
-                            tint = colors.muted,
+                            tint = colors.muted.copy(alpha = 0.78f),
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -709,17 +637,15 @@ fun SlideToCompleteBar(
             }
         }
 
-        // Machined draggable puck
-        val thumbBg = when {
-            atThreshold -> colors.ok
-            else -> colors.danger
-        }
+        // Machined Swiss-instrument puck (primaryActionBg resting -> emerald ok at threshold)
+        val thumbBg = if (atThreshold) colors.ok else colors.primaryActionBg
+        val thumbFg = if (atThreshold) Color.White else colors.primaryActionFg
         Box(
             modifier = Modifier
                 .padding(4.dp)
                 .offset { IntOffset(animatedDragPx.roundToInt(), 0) }
-                .size(48.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .size(46.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .background(thumbBg)
                 .pointerInput(enabled, maxDragPx) {
                     if (!enabled) return@pointerInput
@@ -762,17 +688,17 @@ fun SlideToCompleteBar(
                 Icon(
                     imageVector = Icons.Default.Check,
                     contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(22.dp)
+                    tint = thumbFg,
+                    modifier = Modifier.size(20.dp)
                 )
             } else {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(Modifier.width(2.dp).height(14.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.55f)))
-                    Box(Modifier.width(2.dp).height(18.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.92f)))
-                    Box(Modifier.width(2.dp).height(14.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.55f)))
+                    Box(Modifier.width(2.dp).height(13.dp).clip(CircleShape).background(thumbFg.copy(alpha = 0.55f)))
+                    Box(Modifier.width(2.dp).height(17.dp).clip(CircleShape).background(thumbFg.copy(alpha = 0.92f)))
+                    Box(Modifier.width(2.dp).height(13.dp).clip(CircleShape).background(thumbFg.copy(alpha = 0.55f)))
                 }
             }
         }

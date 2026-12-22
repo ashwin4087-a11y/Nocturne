@@ -44,7 +44,6 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsNotFixed
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -94,6 +93,7 @@ import com.example.ui.components.NocturneBrandLogo
 import com.example.ui.components.NocturneButton
 import com.example.ui.components.NocturneHairlineDivider
 import com.example.ui.components.NocturneLiveJourneyMap
+import com.example.ui.components.NocturneReadinessInstrumentIcon
 import com.example.ui.components.NocturneStatusPill
 import com.example.ui.components.NocturneTone
 import com.example.ui.components.RouteDeviationBanner
@@ -444,7 +444,15 @@ fun ActiveJourneyScreen(
                             NocturneButton(
                                 text = "Readiness",
                                 onClick = onNavigateToReadiness,
-                                icon = Icons.Default.Shield,
+                                leadingIconContent = {
+                                    NocturneReadinessInstrumentIcon(
+                                        tone = NocturneTone.ERROR,
+                                        size = 18.dp,
+                                        tint = colors.ink,
+                                        cutoutColor = colors.surface,
+                                        showStatusJewel = false
+                                    )
+                                },
                                 isSecondary = true,
                                 minHeight = 48.dp,
                                 modifier = Modifier.weight(1f)

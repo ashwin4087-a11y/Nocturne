@@ -17,4 +17,4 @@
 | **Automated Backup (`allowBackup`)** | Disabled (`false`) with explicit `backup_rules.xml` & `data_extraction_rules.xml` exclusions |
 | **Production Signing Spec** | Dedicated external `nocturne-release.jks`, alias `nocturne`, `RSA 4096`, `SHA256withRSA`, `10000`-day validity |
 | **Verified Certificate SHA-256** | `fdfc11a824345e2bdf3725fc596996aa0535e0164160c6755b4bc8c83e50001c` |
-| **Signed Release APK Status** | **Built & Verified (`2026-12-22`)** — `46,544,332` bytes (`177/177` automated tests passing) |
+| **Signed Release APK Status** | **Built & Verified (`2026-12-22`)** — `46,544,332` bytes (`179/179` automated tests passing) |

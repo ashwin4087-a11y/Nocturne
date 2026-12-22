@@ -66,11 +66,11 @@ import com.example.map.MapOfflineCacheStatus
 import com.example.ui.components.ActionRow
 import com.example.ui.components.NocturneButton
 import com.example.ui.components.NocturneHairlineDivider
+import com.example.ui.components.NocturneReadinessCard
 import com.example.ui.components.NocturneScreenScaffoldBackground
 import com.example.ui.components.NocturneScreenTopBar
 import com.example.ui.components.NocturneTone
 import com.example.ui.components.SectionHeader
-import com.example.ui.components.StatusLine
 import com.example.ui.components.nocturneEditorialContentPadding
 import com.example.ui.theme.NocturneTheme
 
@@ -194,7 +194,7 @@ fun ReadinessCheckScreen(
                     includeNavBarInset = false
                 )
             ) {
-                // Honest Readiness Overview
+                // Honest Readiness Overview Instrument Card
                 item {
                     val (summaryText, summaryTone) = when {
                         actionNeededItems.isEmpty() ->
@@ -204,16 +204,12 @@ fun ReadinessCheckScreen(
                         else ->
                             "${recommendedNeeded.size} recommended check(s) for background & exact timing" to NocturneTone.WARNING
                     }
-                    StatusLine(
-                        text = summaryText,
+                    NocturneReadinessCard(
+                        overline = "PRE-FLIGHT INSTRUMENT · ${readyItems.size}/${systemItems.size} ACTIVE",
+                        headline = summaryText,
+                        subtitle = "Verify Android can keep GPS awake and sound wake-up alerts on time while sleeping on board.",
                         tone = summaryTone,
                         testTag = "readiness_summary_status"
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "Before sleeping on a bus or train, verify Android can keep GPS awake and sound wake-up alerts on time.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.muted
                     )
                     Spacer(modifier = Modifier.height(20.dp))
                 }

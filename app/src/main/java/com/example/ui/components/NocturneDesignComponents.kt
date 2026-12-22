@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,8 +52,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -741,6 +748,7 @@ fun NocturneButton(
     isSoftDanger: Boolean = false,
     enabled: Boolean = true,
     icon: ImageVector? = null,
+    leadingIconContent: (@Composable () -> Unit)? = null,
     testTag: String = "nocturne_button",
     minHeight: Dp = NocturneTheme.sizes.primaryButtonHeight
 ) {
@@ -801,7 +809,10 @@ fun NocturneButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            if (icon != null) {
+            if (leadingIconContent != null) {
+                leadingIconContent()
+                Spacer(modifier = Modifier.width(8.dp))
+            } else if (icon != null) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
@@ -947,6 +958,293 @@ fun NocturneAlertBanner(
                         text = actionLabel,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                         color = fg
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Swiss transit flight-deck calibration gauge representing Pre-Flight Readiness.
+ * Drawn with optical bezel proportions, 4 cardinal calibration ticks, a broken horizon
+ * datum line, a northbound transit waypoint chevron, and a bezel-seated status jewel.
+ */
+@Composable
+fun NocturneReadinessInstrumentIcon(
+    tone: NocturneTone,
+    modifier: Modifier = Modifier,
+    size: Dp = 22.dp,
+    tint: Color = NocturneTheme.colors.ink,
+    showStatusJewel: Boolean = true,
+    cutoutColor: Color = NocturneTheme.colors.bg,
+    contentDescription: String? = null
+) {
+    val colors = NocturneTheme.colors
+    val jewelColor = when (tone) {
+        NocturneTone.SUCCESS -> colors.ok
+        NocturneTone.WARNING -> colors.warn
+        NocturneTone.ERROR -> colors.danger
+        NocturneTone.INFO -> colors.accent
+        NocturneTone.NEUTRAL -> colors.muted
+    }
+
+    val semMod = if (!contentDescription.isNullOrBlank()) {
+        modifier.semantics { this.contentDescription = contentDescription }
+    } else {
+        modifier
+    }
+
+    Canvas(
+        modifier = semMod.size(size)
+    ) {
+        val w = this.size.width
+        val h = this.size.height
+        val unit = minOf(w, h) / 24f
+        val cx = w / 2f
+        val cy = h / 2f
+        val bezelRadius = 9.2f * unit
+        val strokePrimary = 1.55f * unit
+        val strokeFine = 1.2f * unit
+
+        // Outer calibrated bezel with subtle top-right clearance when status jewel is active
+        if (showStatusJewel) {
+            drawArc(
+                color = tint.copy(alpha = 0.88f),
+                startAngle = -20f,
+                sweepAngle = 318f,
+                useCenter = false,
+                topLeft = Offset(cx - bezelRadius, cy - bezelRadius),
+                size = Size(bezelRadius * 2f, bezelRadius * 2f),
+                style = Stroke(width = strokePrimary, cap = StrokeCap.Round)
+            )
+        } else {
+            drawCircle(
+                color = tint.copy(alpha = 0.88f),
+                radius = bezelRadius,
+                center = Offset(cx, cy),
+                style = Stroke(width = strokePrimary)
+            )
+        }
+
+        // Four crisp cardinal calibration ticks inset inside bezel (N omitted above arrow apex for clean breathing room)
+        val tickColor = tint.copy(alpha = 0.48f)
+        // Top zenith short tick
+        drawLine(
+            color = tickColor,
+            start = Offset(cx, cy - bezelRadius),
+            end = Offset(cx, cy - 7.3f * unit),
+            strokeWidth = strokeFine,
+            cap = StrokeCap.Round
+        )
+        // Bottom nadir tick
+        drawLine(
+            color = tickColor,
+            start = Offset(cx, cy + 7.4f * unit),
+            end = Offset(cx, cy + bezelRadius),
+            strokeWidth = strokeFine,
+            cap = StrokeCap.Round
+        )
+        // Left horizontal datum tick
+        drawLine(
+            color = tickColor,
+            start = Offset(cx - bezelRadius, cy + 0.8f * unit),
+            end = Offset(cx - 5.2f * unit, cy + 0.8f * unit),
+            strokeWidth = strokeFine,
+            cap = StrokeCap.Round
+        )
+        // Right horizontal datum tick
+        drawLine(
+            color = tickColor,
+            start = Offset(cx + 5.2f * unit, cy + 0.8f * unit),
+            end = Offset(cx + bezelRadius, cy + 0.8f * unit),
+            strokeWidth = strokeFine,
+            cap = StrokeCap.Round
+        )
+
+        // Northbound transit waypoint chevron centered cleanly in the instrument bore
+        val waypoint = Path().apply {
+            moveTo(cx, cy - 5.2f * unit)
+            lineTo(cx + 3.65f * unit, cy + 3.2f * unit)
+            lineTo(cx, cy + 1.55f * unit)
+            lineTo(cx - 3.65f * unit, cy + 3.2f * unit)
+            close()
+        }
+        drawPath(
+            path = waypoint,
+            color = tint,
+            style = Stroke(
+                width = strokePrimary,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+
+        // Fine center datum dot anchored beneath chevron notch
+        drawCircle(
+            color = if (showStatusJewel) jewelColor else tint.copy(alpha = 0.85f),
+            radius = 1.15f * unit,
+            center = Offset(cx, cy + 4.9f * unit)
+        )
+
+        // Precision bezel-seated status jewel at ~1:30 clock shoulder
+        if (showStatusJewel) {
+            val jx = cx + 6.95f * unit
+            val jy = cy - 6.75f * unit
+            drawCircle(
+                color = cutoutColor,
+                radius = 3.55f * unit,
+                center = Offset(jx, jy)
+            )
+            drawCircle(
+                color = jewelColor,
+                radius = 2.35f * unit,
+                center = Offset(jx, jy)
+            )
+        }
+    }
+}
+
+/**
+ * Shared Pre-Flight Readiness instrument card visually paired with [NocturneReadinessInstrumentIcon].
+ */
+@Composable
+fun NocturneReadinessCard(
+    headline: String,
+    tone: NocturneTone,
+    modifier: Modifier = Modifier,
+    overline: String = "PRE-FLIGHT INSTRUMENT",
+    subtitle: String? = null,
+    actionLabel: String? = null,
+    onClick: (() -> Unit)? = null,
+    compact: Boolean = false,
+    testTag: String? = null
+) {
+    val colors = NocturneTheme.colors
+    val containerColor = when (tone) {
+        NocturneTone.ERROR -> colors.dangerBg
+        NocturneTone.WARNING -> colors.warnBg
+        NocturneTone.SUCCESS -> colors.surfaceSubtle
+        else -> colors.surfaceSubtle
+    }
+    val borderColor = when (tone) {
+        NocturneTone.ERROR -> colors.danger.copy(alpha = 0.42f)
+        NocturneTone.WARNING -> colors.warn.copy(alpha = 0.44f)
+        NocturneTone.SUCCESS -> colors.border
+        else -> colors.border
+    }
+    val accentFg = when (tone) {
+        NocturneTone.ERROR -> colors.dangerText
+        NocturneTone.WARNING -> colors.warnText
+        NocturneTone.SUCCESS -> colors.okText
+        NocturneTone.INFO -> colors.accent
+        NocturneTone.NEUTRAL -> colors.muted
+    }
+    val housingBg = when (tone) {
+        NocturneTone.ERROR -> colors.danger.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
+        NocturneTone.WARNING -> colors.warn.copy(alpha = if (colors.isDark) 0.16f else 0.12f)
+        NocturneTone.SUCCESS -> colors.ok.copy(alpha = if (colors.isDark) 0.14f else 0.10f)
+        else -> colors.surface
+    }
+    val housingBorder = when (tone) {
+        NocturneTone.ERROR -> colors.danger.copy(alpha = 0.35f)
+        NocturneTone.WARNING -> colors.warn.copy(alpha = 0.38f)
+        NocturneTone.SUCCESS -> colors.ok.copy(alpha = 0.35f)
+        else -> colors.border
+    }
+
+    val shape = RoundedCornerShape(NocturneTheme.radius.md)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+            .clip(shape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(role = Role.Button, onClick = onClick)
+                } else {
+                    Modifier
+                }
+            ),
+        shape = shape,
+        color = containerColor,
+        border = BorderStroke(NocturneTheme.borders.hairline, borderColor)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    horizontal = 14.dp,
+                    vertical = if (compact) 10.dp else 13.dp
+                ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 34.dp else 40.dp)
+                    .clip(CircleShape)
+                    .background(housingBg)
+                    .border(NocturneTheme.borders.hairline, housingBorder, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                NocturneReadinessInstrumentIcon(
+                    tone = tone,
+                    size = if (compact) 20.dp else 23.dp,
+                    tint = if (tone == NocturneTone.SUCCESS) colors.ink else accentFg,
+                    cutoutColor = containerColor,
+                    showStatusJewel = true
+                )
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                if (!compact) {
+                    Text(
+                        text = overline,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (tone == NocturneTone.SUCCESS) colors.muted else accentFg.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                }
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = if (tone == NocturneTone.SUCCESS) colors.ink else accentFg,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = subtitle,
+                        style = NocturneNumericTypography.metricCaption,
+                        color = colors.muted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (!actionLabel.isNullOrBlank()) {
+                Spacer(modifier = Modifier.width(10.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+                        .background(colors.surface.copy(alpha = if (colors.isDark) 0.55f else 0.72f))
+                        .border(NocturneTheme.borders.hairline, borderColor, RoundedCornerShape(NocturneTheme.radius.sm))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = accentFg,
+                        maxLines = 1
                     )
                 }
             }

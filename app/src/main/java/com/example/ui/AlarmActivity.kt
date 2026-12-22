@@ -310,15 +310,15 @@ fun AlarmWakeScreen(
     val lineColor = when {
         alertState == AlarmScreenState.COMPLETED -> colors.ok
         isUrgent -> colors.danger
-        transportMode.equals("TRAIN", ignoreCase = true) -> colors.accent
+        alertState == AlarmScreenState.TRACKING || alertState == AlarmScreenState.SNOOZED -> colors.accent
         else -> colors.warn
     }
 
     val horizonGlow = when (alertState) {
-        AlarmScreenState.COMPLETED -> colors.ok.copy(alpha = 0.16f)
-        AlarmScreenState.TRACKING -> Color(0xFF38BDF8).copy(alpha = 0.14f)
-        AlarmScreenState.SNOOZED -> Color(0xFF818CF8).copy(alpha = 0.14f)
-        AlarmScreenState.RINGING -> if (isUrgent) colors.danger.copy(alpha = 0.22f) else colors.warn.copy(alpha = 0.16f)
+        AlarmScreenState.COMPLETED -> colors.ok.copy(alpha = 0.06f)
+        AlarmScreenState.TRACKING -> colors.accent.copy(alpha = 0.05f)
+        AlarmScreenState.SNOOZED -> colors.accent.copy(alpha = 0.06f)
+        AlarmScreenState.RINGING -> if (isUrgent) colors.danger.copy(alpha = 0.09f) else colors.warn.copy(alpha = 0.07f)
     }
 
     val statusKicker = when (alertState) {
@@ -331,7 +331,7 @@ fun AlarmWakeScreen(
     val kickerColor = when (alertState) {
         AlarmScreenState.COMPLETED -> colors.okText
         AlarmScreenState.TRACKING -> colors.accent
-        AlarmScreenState.SNOOZED -> if (colors.isDark) Color(0xFFA5B4FC) else Color(0xFF4F46E5)
+        AlarmScreenState.SNOOZED -> colors.accent
         AlarmScreenState.RINGING -> if (isUrgent) colors.dangerText else colors.warnText
     }
 
@@ -342,11 +342,11 @@ fun AlarmWakeScreen(
             .fillMaxSize()
             .background(colors.bg)
     ) {
-        // Subtle atmospheric horizon tint
+        // Understated atmospheric horizon tint
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(260.dp)
+                .height(180.dp)
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(horizonGlow, Color.Transparent)
@@ -466,6 +466,7 @@ fun AlarmWakeScreen(
             }
 
             // Bottom Thumb-Zone Action Deck covering all 4 states
+            NocturneHairlineDivider()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -513,24 +514,13 @@ fun AlarmWakeScreen(
                             isUrgent = isUrgent
                         )
 
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(NocturneTheme.radius.sm))
-                                .clickable(role = Role.Button) {
-                                    alertStateName = AlarmScreenState.COMPLETED.name
-                                    onDismissAndEnd()
-                                }
-                                .testTag("alarm_dismiss_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Confirm arrival & complete journey",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.dangerText
-                            )
-                        }
+                        ConfirmArrivalFallbackAction(
+                            isUrgent = isUrgent,
+                            onClick = {
+                                alertStateName = AlarmScreenState.COMPLETED.name
+                                onDismissAndEnd()
+                            }
+                        )
                     }
 
                     AlarmScreenState.SNOOZED -> {
@@ -570,23 +560,13 @@ fun AlarmWakeScreen(
                             }
                         )
 
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable(role = Role.Button) {
-                                    alertStateName = AlarmScreenState.COMPLETED.name
-                                    onDismissAndEnd()
-                                }
-                                .testTag("alarm_dismiss_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Confirm arrival & complete journey",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.dangerText
-                            )
-                        }
+                        ConfirmArrivalFallbackAction(
+                            isUrgent = false,
+                            onClick = {
+                                alertStateName = AlarmScreenState.COMPLETED.name
+                                onDismissAndEnd()
+                            }
+                        )
                     }
 
                     AlarmScreenState.TRACKING -> {
@@ -611,23 +591,13 @@ fun AlarmWakeScreen(
                             label = "Slide to complete journey"
                         )
 
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable(role = Role.Button) {
-                                    alertStateName = AlarmScreenState.COMPLETED.name
-                                    onDismissAndEnd()
-                                }
-                                .testTag("alarm_dismiss_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Confirm arrival & complete journey",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.dangerText
-                            )
-                        }
+                        ConfirmArrivalFallbackAction(
+                            isUrgent = false,
+                            onClick = {
+                                alertStateName = AlarmScreenState.COMPLETED.name
+                                onDismissAndEnd()
+                            }
+                        )
                     }
 
                     AlarmScreenState.COMPLETED -> {
@@ -643,6 +613,29 @@ fun AlarmWakeScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ConfirmArrivalFallbackAction(
+    isUrgent: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = NocturneTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(NocturneTheme.radius.sm))
+            .clickable(role = Role.Button, onClick = onClick)
+            .testTag("alarm_dismiss_button"),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "Confirm arrival & complete journey",
+            style = MaterialTheme.typography.labelLarge,
+            color = if (isUrgent) colors.ink.copy(alpha = 0.85f) else colors.muted
+        )
     }
 }
 

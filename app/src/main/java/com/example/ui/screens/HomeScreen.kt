@@ -25,7 +25,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +56,8 @@ import com.example.ui.components.ActionRow
 import com.example.ui.components.NocturneBrandLogo
 import com.example.ui.components.NocturneButton
 import com.example.ui.components.NocturneHairlineDivider
+import com.example.ui.components.NocturneReadinessCard
+import com.example.ui.components.NocturneReadinessInstrumentIcon
 import com.example.ui.components.NocturneScreenScaffoldBackground
 import com.example.ui.components.NocturneScreenTopBar
 import com.example.ui.components.NocturneSurfaceCard
@@ -109,7 +110,17 @@ fun HomeScreen(
     val colors = NocturneTheme.colors
     val spacing = NocturneTheme.spacing
     var showTicketSheet by rememberSaveable { mutableStateOf(false) }
+    val systemReadinessItems = readinessItems.filter { !it.key.startsWith("OFFLINE_") && !it.isOptional }
     val pendingReadinessCount = readinessItems.count { !it.isReady && !it.isOptional }
+    val requiredMissingCount = readinessItems.count {
+        !it.isReady && it.key in setOf("FINE_LOCATION", "NOTIFICATIONS", "GPS_HARDWARE")
+    }
+    val readinessTone = when {
+        requiredMissingCount > 0 -> NocturneTone.ERROR
+        pendingReadinessCount > 0 -> NocturneTone.WARNING
+        systemReadinessItems.isNotEmpty() -> NocturneTone.SUCCESS
+        else -> NocturneTone.NEUTRAL
+    }
     val historicalJourneys = remember(journeyHistory) {
         journeyHistory.filter { it.status != JourneyStatus.ACTIVE }
     }
@@ -143,22 +154,33 @@ fun HomeScreen(
                             .size(NocturneTheme.sizes.minTouchTarget)
                             .testTag("readiness_check_button")
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = "Pre-Flight Readiness Checklist",
+                        val dialBorderColor = when (readinessTone) {
+                            NocturneTone.ERROR -> colors.danger.copy(alpha = 0.45f)
+                            NocturneTone.WARNING -> colors.warn.copy(alpha = 0.50f)
+                            NocturneTone.SUCCESS -> colors.border
+                            else -> colors.border
+                        }
+                        val dialContainerColor = when (readinessTone) {
+                            NocturneTone.ERROR -> colors.dangerBg
+                            NocturneTone.WARNING -> colors.warnBg
+                            else -> colors.surfaceSubtle
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(dialContainerColor)
+                                .border(NocturneTheme.borders.hairline, dialBorderColor, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            NocturneReadinessInstrumentIcon(
+                                tone = readinessTone,
+                                size = 21.dp,
                                 tint = colors.ink,
-                                modifier = Modifier.size(20.dp)
+                                cutoutColor = dialContainerColor,
+                                showStatusJewel = systemReadinessItems.isNotEmpty() || pendingReadinessCount > 0,
+                                contentDescription = "Pre-Flight Readiness Checklist"
                             )
-                            if (pendingReadinessCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(8.dp)
-                                        .background(colors.warn, CircleShape)
-                                        .border(1.5.dp, colors.bg, CircleShape)
-                                )
-                            }
                         }
                     }
                     IconButton(
@@ -188,7 +210,7 @@ fun HomeScreen(
                     includeNavBarInset = false
                 )
             ) {
-                // Conditional Pre-Flight Readiness Notice (appears only when setup actions remain)
+                // Pre-Flight Readiness Instrument Card (visually paired with the top-bar flight-deck gauge)
                 if (pendingReadinessCount > 0) {
                     item {
                         val checkText = if (pendingReadinessCount == 1) {
@@ -196,11 +218,32 @@ fun HomeScreen(
                         } else {
                             "$pendingReadinessCount checks needed · GPS & alarm setup"
                         }
-                        StatusLine(
-                            text = checkText,
-                            tone = NocturneTone.WARNING,
+                        NocturneReadinessCard(
+                            headline = checkText,
+                            subtitle = "Verify GPS & wake alerts before resting on board",
+                            tone = if (requiredMissingCount > 0) NocturneTone.ERROR else NocturneTone.WARNING,
                             actionLabel = "Review →",
-                            onActionClick = onNavigateToReadiness,
+                            onClick = onNavigateToReadiness,
+                            testTag = "home_readiness_banner"
+                        )
+                        Spacer(modifier = Modifier.height(18.dp))
+                    }
+                } else if (systemReadinessItems.isNotEmpty()) {
+                    item {
+                        val readyOfflineCount = readinessItems.count { it.key.startsWith("OFFLINE_") && it.isReady }
+                        val totalOfflineCount = readinessItems.count { it.key.startsWith("OFFLINE_") }
+                        val offlineSummary = if (totalOfflineCount > 0) {
+                            "GPS & alerts armed · $readyOfflineCount/$totalOfflineCount offline checks ready"
+                        } else {
+                            "GPS & wake alerts armed for overnight sleep"
+                        }
+                        NocturneReadinessCard(
+                            headline = "Pre-flight systems ready",
+                            subtitle = offlineSummary,
+                            tone = NocturneTone.SUCCESS,
+                            actionLabel = "Inspect →",
+                            onClick = onNavigateToReadiness,
+                            compact = true,
                             testTag = "home_readiness_banner"
                         )
                         Spacer(modifier = Modifier.height(18.dp))
