@@ -43,7 +43,7 @@ class NocturneApplication : Application() {
         try {
             NotificationHelper.createChannels(this)
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.w("NocturneApp", "Notification channel setup failed: ${e.message}")
         }
     }
 }

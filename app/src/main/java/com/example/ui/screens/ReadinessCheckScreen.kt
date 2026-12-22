@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -107,6 +108,29 @@ fun ReadinessCheckScreen(
         context.startActivity(intent)
     }
 
+    val openFullScreenIntentSettings = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val fsiIntent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+            }
+            try {
+                context.startActivity(fsiIntent)
+            } catch (_: Exception) {
+                openAppSettings()
+            }
+        } else {
+            openAppSettings()
+        }
+    }
+
+    val openSoundSettings = {
+        try {
+            context.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS))
+        } catch (_: Exception) {
+            openAppSettings()
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -127,7 +151,11 @@ fun ReadinessCheckScreen(
     val fineReady = readinessItems.firstOrNull { it.key == "FINE_LOCATION" }?.isReady == true
 
     NocturneScreenScaffoldBackground(modifier = modifier.fillMaxSize()) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+        ) {
             NocturneScreenTopBar(
                 title = "Pre-flight readiness",
                 onBack = onBack,
@@ -155,7 +183,8 @@ fun ReadinessCheckScreen(
                 contentPadding = nocturneEditorialContentPadding(
                     horizontal = spacing.screenMargin,
                     top = 6.dp,
-                    bottom = 28.dp
+                    bottom = 24.dp,
+                    includeNavBarInset = false
                 )
             ) {
                 // Honest Readiness Overview
@@ -245,6 +274,8 @@ fun ReadinessCheckScreen(
                                     }
                                 }
                             },
+                            onOpenFullScreenIntentSettings = openFullScreenIntentSettings,
+                            onOpenSoundSettings = openSoundSettings,
                             onOpenLocationSourceSettings = {
                                 try {
                                     context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
@@ -298,6 +329,8 @@ fun ReadinessCheckScreen(
                                     }
                                 }
                             },
+                            onOpenFullScreenIntentSettings = openFullScreenIntentSettings,
+                            onOpenSoundSettings = openSoundSettings,
                             onOpenLocationSourceSettings = {}
                         )
                     }
@@ -396,6 +429,8 @@ private fun ReadinessActionNeededRow(
     onOpenAppSettings: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onOpenExactAlarmSettings: () -> Unit,
+    onOpenFullScreenIntentSettings: () -> Unit,
+    onOpenSoundSettings: () -> Unit,
     onOpenLocationSourceSettings: () -> Unit
 ) {
     val colors = NocturneTheme.colors
@@ -519,6 +554,42 @@ private fun ReadinessActionNeededRow(
                         testTag = "request_exact_alarm_button"
                     )
                 }
+            }
+
+            "FULL_SCREEN_INTENT" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    Text(
+                        text = "Android restricts full-screen wake overlays on newer OS releases unless enabled in App Settings.",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                        color = colors.warnText
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    NocturneButton(
+                        text = "Allow full-screen alerts",
+                        isSecondary = true,
+                        onClick = onOpenFullScreenIntentSettings,
+                        icon = Icons.Default.Notifications,
+                        minHeight = 48.dp,
+                        testTag = "request_full_screen_intent_button"
+                    )
+                }
+            }
+
+            "ALARM_VOLUME" -> {
+                Text(
+                    text = "NOCTURNE never overrides your phone's volume silently. Raise Alarm volume in Sound settings so your wake-up tone is clearly audible.",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                    color = colors.warnText
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                NocturneButton(
+                    text = "Open Sound & volume settings",
+                    isSecondary = true,
+                    onClick = onOpenSoundSettings,
+                    icon = Icons.Default.Alarm,
+                    minHeight = 48.dp,
+                    testTag = "open_sound_settings_button"
+                )
             }
 
             "NOTIFICATIONS" -> {

@@ -5,6 +5,7 @@ import com.example.data.remote.rail.OverpassRailApiClient
 import com.example.data.remote.rail.OverpassRailApiService
 import com.example.engine.GeoMath
 import com.squareup.moshi.JsonDataException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -119,6 +120,8 @@ class OsmRailProvider(
             return Result.failure(IllegalStateException("Malformed Overpass railway payload.", e))
         } catch (e: EOFException) {
             return Result.failure(IllegalStateException("Incomplete Overpass railway response.", e))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             return Result.failure(IllegalStateException("Railway geometry lookup failed unexpectedly.", e))
         }

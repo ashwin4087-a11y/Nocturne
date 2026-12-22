@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
@@ -16,6 +17,7 @@ import com.example.data.db.RouteGeometryCodec
 import com.example.data.model.DestinationSearchState
 import com.example.data.model.DestinationSuggestion
 import com.example.data.model.DistanceSource
+import com.example.data.model.ExtractedTicket
 import com.example.data.model.JourneyEntity
 import com.example.data.model.PersistedRouteEntity
 import com.example.data.model.ReadinessItem
@@ -28,6 +30,9 @@ import com.example.data.repository.ActiveRouteHolder
 import com.example.data.repository.JourneyRepository
 import com.example.data.repository.RoutingRepository
 import com.example.data.repository.UserSettingsRepository
+import com.example.data.ticket.TicketImportManager
+import com.example.data.ticket.TicketImportResult
+import com.example.data.ticket.TicketImportSourceType
 import com.example.engine.GeoMath
 import com.example.engine.RouteIntelligence
 import com.example.location.AndroidLocationProvider
@@ -39,6 +44,7 @@ import com.example.map.LiveMapGeometry
 import com.example.map.ResolvedVehicleHeading
 import com.example.service.NocturneAlarmManager
 import com.example.service.NocturneTrackingService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -50,8 +56,32 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+
+enum class TicketImportStage {
+    IDLE,
+    PREPARING_FILE,
+    EXTRACTING,
+    REVIEW,
+    ERROR
+}
+
+data class TicketImportUiState(
+    val isSheetOpen: Boolean = false,
+    val selectedUri: Uri? = null,
+    val selectedSourceType: TicketImportSourceType? = null,
+    val stage: TicketImportStage = TicketImportStage.IDLE,
+    val rawInputText: String = "",
+    val extractedTicket: ExtractedTicket? = null,
+    val errorMessage: String? = null,
+    val statusMessage: String? = null
+) {
+    val isProcessing: Boolean
+        get() = stage == TicketImportStage.PREPARING_FILE || stage == TicketImportStage.EXTRACTING
+}
 
 class NocturneViewModel(
     private val context: Context,
@@ -188,11 +218,16 @@ class NocturneViewModel(
     private val _trackingRecoveryNotice = MutableStateFlow<String?>(null)
     val trackingRecoveryNotice: StateFlow<String?> = _trackingRecoveryNotice.asStateFlow()
 
+    private val _ticketImportState = MutableStateFlow(TicketImportUiState())
+    val ticketImportState: StateFlow<TicketImportUiState> = _ticketImportState.asStateFlow()
+
     val isTrackingServiceRunning: StateFlow<Boolean> = NocturneTrackingService.isTrackingActive
 
     private var searchJob: Job? = null
     private var originSearchJob: Job? = null
     private var routeJob: Job? = null
+    private var ticketImportJob: Job? = null
+    private var ticketImportGeneration: Long = 0L
     private val startJourneyInProgress = AtomicBoolean(false)
 
     init {
@@ -552,7 +587,37 @@ class NocturneViewModel(
             )
         )
 
-        // 4. Notifications
+        // 4. Full-Screen Intent (Android 14+ lock-screen alarm overlay permission)
+        val fsiGranted = NocturneAlarmManager.canUseFullScreenIntent(context)
+        list.add(
+            ReadinessItem(
+                key = "FULL_SCREEN_INTENT",
+                title = "Full-Screen Wake Alerts (Lock Screen)",
+                explanation = if (fsiGranted) {
+                    "Wake-up alert can appear directly over the lock screen."
+                } else {
+                    "Full-screen alerts are restricted; wake-up alerts may show only as a compact banner on the lock screen."
+                },
+                isReady = fsiGranted
+            )
+        )
+
+        // 5. Alarm Audio Stream Volume (read-only safety check)
+        val alarmVolume = NocturneAlarmManager.getAlarmVolumeStatus(context)
+        list.add(
+            ReadinessItem(
+                key = "ALARM_VOLUME",
+                title = "Alarm Sound Volume",
+                explanation = if (alarmVolume.isDangerouslyLow) {
+                    "Alarm volume is dangerously low (${alarmVolume.currentVolume}/${alarmVolume.maxVolume}). Raise Alarm volume so the wake sound can wake you."
+                } else {
+                    "Alarm audio stream at ${alarmVolume.currentVolume}/${alarmVolume.maxVolume} — wake sound audible."
+                },
+                isReady = !alarmVolume.isDangerouslyLow
+            )
+        )
+
+        // 6. Notifications
         val notifGranted = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 ContextCompat.checkSelfPermission(
@@ -773,6 +838,184 @@ class NocturneViewModel(
 
     fun setOnboardingCompleted(completed: Boolean) {
         settingsRepo.setOnboardingCompleted(completed)
+    }
+
+    fun openTicketImportSheet() {
+        _ticketImportState.update { it.copy(isSheetOpen = true) }
+    }
+
+    fun closeTicketImportSheet(clearDraft: Boolean = true) {
+        if (clearDraft) {
+            ticketImportGeneration++
+            ticketImportJob?.cancel()
+            ticketImportJob = null
+            _ticketImportState.value = TicketImportUiState(isSheetOpen = false)
+        } else {
+            _ticketImportState.update { it.copy(isSheetOpen = false) }
+        }
+    }
+
+    fun onTicketRawTextChanged(text: String) {
+        _ticketImportState.update {
+            it.copy(
+                rawInputText = text,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun backToTicketInput() {
+        ticketImportGeneration++
+        ticketImportJob?.cancel()
+        ticketImportJob = null
+        _ticketImportState.update {
+            it.copy(
+                stage = TicketImportStage.IDLE,
+                extractedTicket = null,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    fun extractTicketFromRawText(rawText: String) {
+        if (rawText.isBlank()) {
+            _ticketImportState.update {
+                it.copy(
+                    isSheetOpen = true,
+                    stage = TicketImportStage.ERROR,
+                    errorMessage = "Paste booking text or choose a PDF/image file first."
+                )
+            }
+            return
+        }
+        val parsed = TicketImportManager.extractFromText(rawText)
+        _ticketImportState.update {
+            it.copy(
+                isSheetOpen = true,
+                stage = TicketImportStage.REVIEW,
+                rawInputText = rawText,
+                extractedTicket = parsed,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    /**
+     * Common URI-to-extraction entrypoint shared by OpenDocument, PickVisualMedia, GetContent,
+     * and Android Share Sheet (ACTION_SEND). Stages the ContentResolver stream completely to
+     * local cache before invoking PDF/image extraction so recomposition or transient URI grants
+     * cannot abort or drop extraction mid-flight.
+     */
+    fun handlePickedTicketUri(
+        uri: Uri?,
+        sourceType: TicketImportSourceType?,
+        mimeHint: String? = null
+    ) {
+        if (uri == null) {
+            // Picker was cancelled by user; preserve sheet visibility and current draft cleanly.
+            _ticketImportState.update { it.copy(isSheetOpen = true) }
+            return
+        }
+
+        val appContext = context.applicationContext
+        TicketImportManager.tryTakePersistableReadPermission(appContext, uri)
+
+        val generation = ++ticketImportGeneration
+        ticketImportJob?.cancel()
+
+        _ticketImportState.update {
+            it.copy(
+                isSheetOpen = true,
+                selectedUri = uri,
+                selectedSourceType = sourceType,
+                stage = TicketImportStage.PREPARING_FILE,
+                extractedTicket = null,
+                errorMessage = null,
+                statusMessage = "Preparing selected ticket file..."
+            )
+        }
+
+        ticketImportJob = viewModelScope.launch {
+            val stagedResult = withContext(Dispatchers.IO) {
+                TicketImportManager.prepareStagedTicketFile(
+                    context = appContext,
+                    uri = uri,
+                    expectedType = sourceType,
+                    mimeHint = mimeHint
+                )
+            }
+
+            if (generation != ticketImportGeneration) {
+                stagedResult.getOrNull()?.let { runCatching { it.file.delete() } }
+                return@launch
+            }
+
+            val staged = stagedResult.getOrElse { err ->
+                _ticketImportState.update {
+                    if (generation != ticketImportGeneration) it else it.copy(
+                        isSheetOpen = true,
+                        stage = TicketImportStage.ERROR,
+                        extractedTicket = null,
+                        errorMessage = err.message ?: "Unable to read the selected ticket file.",
+                        statusMessage = null
+                    )
+                }
+                return@launch
+            }
+
+            _ticketImportState.update {
+                if (generation != ticketImportGeneration) it else it.copy(
+                    isSheetOpen = true,
+                    selectedSourceType = staged.sourceType,
+                    stage = TicketImportStage.EXTRACTING,
+                    statusMessage = "Reading ticket on-device..."
+                )
+            }
+
+            val importResult = TicketImportManager.extractFromStagedFileResult(appContext, staged)
+            if (generation != ticketImportGeneration) return@launch
+
+            _ticketImportState.update {
+                when (importResult) {
+                    is TicketImportResult.Success -> it.copy(
+                        isSheetOpen = true,
+                        selectedSourceType = staged.sourceType,
+                        stage = TicketImportStage.REVIEW,
+                        extractedTicket = importResult.ticket,
+                        errorMessage = null,
+                        statusMessage = null
+                    )
+                    is TicketImportResult.Failure -> it.copy(
+                        isSheetOpen = true,
+                        selectedSourceType = staged.sourceType,
+                        stage = TicketImportStage.ERROR,
+                        extractedTicket = null,
+                        errorMessage = importResult.message,
+                        statusMessage = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun handleIncomingShareTicket(
+        sharedText: String?,
+        sharedUri: Uri?,
+        sharedMime: String?
+    ) {
+        if (!sharedText.isNullOrBlank()) {
+            extractTicketFromRawText(sharedText)
+        } else if (sharedUri != null) {
+            val inferredType = when {
+                sharedMime?.contains("pdf", ignoreCase = true) == true ||
+                    sharedUri.toString().endsWith(".pdf", ignoreCase = true) -> TicketImportSourceType.PDF
+                sharedMime?.startsWith("image/", ignoreCase = true) == true -> TicketImportSourceType.IMAGE
+                else -> null
+            }
+            handlePickedTicketUri(uri = sharedUri, sourceType = inferredType, mimeHint = sharedMime)
+        }
     }
 
     class Factory(

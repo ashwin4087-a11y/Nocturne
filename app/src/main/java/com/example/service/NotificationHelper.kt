@@ -15,7 +15,8 @@ import com.example.ui.AlarmActivity
 
 object NotificationHelper {
     const val TRACKING_CHANNEL_ID = "nocturne_tracking_channel"
-    const val ALARM_CHANNEL_ID = "nocturne_alarm_channel"
+    const val ALARM_CHANNEL_ID = "nocturne_alarm_silent_v2"
+    private const val LEGACY_ALARM_CHANNEL_ID = "nocturne_alarm_channel"
     const val TRACKING_NOTIFICATION_ID = 1001
     const val ALARM_NOTIFICATION_ID = 1002
     const val RECOVERY_NOTIFICATION_ID = 1003
@@ -37,13 +38,17 @@ object NotificationHelper {
             }
             notificationManager.createNotificationChannel(trackingChannel)
 
-            // Alarm Channel (Critical, high priority, heads-up; vibration handled exclusively by NocturneAlarmManager)
+            // Remove legacy sounding channel on upgrades so only the silent high-priority alarm channel remains
+            runCatching { notificationManager.deleteNotificationChannel(LEGACY_ALARM_CHANNEL_ID) }
+
+            // Alarm Channel (Critical, high priority heads-up & FSI; sound & vibration handled solely by NocturneAlarmManager)
             val alarmChannel = NotificationChannel(
                 ALARM_CHANNEL_ID,
                 "Nocturne Arrival Alarm",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Destination wake-up alarms and critical transit alerts."
+                setSound(null, null)
                 enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
@@ -185,6 +190,8 @@ object NotificationHelper {
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setFullScreenIntent(fullScreenPendingIntent, true)
+            .setSilent(true)
+            .setSound(null)
             .addAction(android.R.drawable.ic_lock_power_off, "Dismiss Alarm", dismissPendingIntent)
             .addAction(android.R.drawable.ic_popup_reminder, "Snooze 5m", snoozePendingIntent)
             .setAutoCancel(false)

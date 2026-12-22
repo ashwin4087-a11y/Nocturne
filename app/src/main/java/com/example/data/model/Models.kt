@@ -100,11 +100,30 @@ data class RouteDeviationEvaluation(
     val recoveryStatus: String? = null
 )
 
+enum class TicketExtractionMethod {
+    PDF_NATIVE_TEXT,
+    PDF_OCR,
+    PDF_HYBRID,
+    IMAGE_OCR,
+    TEXT_INPUT
+}
+
+enum class FieldExtractionConfidence {
+    HIGH,
+    PARTIAL,
+    AMBIGUOUS,
+    MISSING
+}
+
 data class ExtractedTicket(
     val origin: String? = null,
     val destination: String? = null,
     val boardingPoint: String? = null,
     val dropOffPoint: String? = null,
+    val journeyDateStr: String? = null,
+    val trainName: String? = null,
+    val busType: String? = null,
+    val seatNumber: String? = null,
     val transportMode: String = "BUS", // "BUS", "TRAIN", "CAR"
     val operator: String? = null,
     val serviceNumber: String? = null,
@@ -115,7 +134,10 @@ data class ExtractedTicket(
     val intermediateStops: List<String> = emptyList(),
     val confidenceScore: Float = 0.0f, // 0.0 to 1.0
     val rawTextSnippet: String = "",
-    val ambiguousFields: List<String> = emptyList()
+    val ambiguousFields: List<String> = emptyList(),
+    val extractionMethod: TicketExtractionMethod = TicketExtractionMethod.TEXT_INPUT,
+    val fieldConfidence: Map<String, FieldExtractionConfidence> = emptyMap(),
+    val diagnosticSummary: String? = null
 )
 
 @Entity(tableName = "observations")

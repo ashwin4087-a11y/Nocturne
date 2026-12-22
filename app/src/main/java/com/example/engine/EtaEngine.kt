@@ -39,10 +39,35 @@ object EtaEngine {
     ): EtaResult {
         val geometryUsable = isRouteAware && hasVerifiedRouteGeometry
         val isOffCorridor = geometryUsable && crossTrackOffCorridorKm > RouteIntelligence.OFF_CORRIDOR_ETA_FALLBACK_KM
-        val isLatestFixAccurateForArrival = latestAccuracyMeters == null ||
-            (GeoMath.isValidAccuracy(latestAccuracyMeters) && latestAccuracyMeters <= MAX_ARRIVAL_ACCURACY_METERS)
+        val validObs = recentObservations.filter { it.accuracyMeters <= 120f }
+        val hasUsableGpsFix = lastFixTimestamp > 0L || validObs.isNotEmpty()
+        val fixAgeMs = if (lastFixTimestamp > 0) (currentTimeMs - lastFixTimestamp).coerceAtLeast(0L) else 0L
+        val isGpsStale = lastFixTimestamp > 0 && fixAgeMs > STALE_GPS_THRESHOLD_MS
 
-        if ((remainingRouteKm <= 0.25 || straightLineKm <= 0.20) && isLatestFixAccurateForArrival) {
+        if (!hasUsableGpsFix) {
+            val baselinePoint = max(
+                10,
+                ((remainingRouteKm.coerceAtLeast(15.0) / DEFAULT_TRANSIT_SPEED_KMH) * 60.0).toInt()
+            )
+            return EtaResult(
+                pointMinutes = baselinePoint,
+                lowerMinutes = max(5, (baselinePoint * 0.55).toInt()),
+                upperMinutes = max(baselinePoint + 15, (baselinePoint * 1.65).toInt()),
+                confidence = ConfidenceLevel.UNRELIABLE,
+                distanceRemainingKm = remainingRouteKm,
+                straightLineKm = straightLineKm,
+                effectiveSpeedKmh = 0.0,
+                isStationary = false,
+                stationaryDurationMs = 0L,
+                isRouteAware = geometryUsable,
+                explanation = "Awaiting valid GPS fix; arrival estimate cannot be confirmed until signal is acquired."
+            )
+        }
+
+        val isLatestFixAccurateForArrival = (latestAccuracyMeters == null && validObs.isNotEmpty()) ||
+            (latestAccuracyMeters != null && GeoMath.isValidAccuracy(latestAccuracyMeters) && latestAccuracyMeters <= MAX_ARRIVAL_ACCURACY_METERS)
+
+        if (!isGpsStale && (remainingRouteKm <= 0.25 || straightLineKm <= 0.20) && isLatestFixAccurateForArrival) {
             return EtaResult(
                 pointMinutes = 0,
                 lowerMinutes = 0,
@@ -57,12 +82,6 @@ object EtaEngine {
                 explanation = "Destination reached or within arrival perimeter."
             )
         }
-
-        val fixAgeMs = if (lastFixTimestamp > 0) currentTimeMs - lastFixTimestamp else 0L
-        val isGpsStale = lastFixTimestamp > 0 && fixAgeMs > STALE_GPS_THRESHOLD_MS
-
-        // Filter valid observations (exclude extreme sensor inaccuracies > 120m)
-        val validObs = recentObservations.filter { it.accuracyMeters <= 120f }
 
         // --- 1. STOP DETECTION & STATIONARY DURATION ---
         val recentFive = validObs.take(5)

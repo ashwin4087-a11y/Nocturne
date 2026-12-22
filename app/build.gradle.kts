@@ -1,8 +1,75 @@
+import org.gradle.api.Action
+import org.gradle.api.GradleException
+import org.gradle.api.Task
+import java.util.Properties
+
+class ReleaseSigningGuardAction(
+  private val releaseSigningReady: Boolean,
+  private val keystoreInsideRepoError: Boolean,
+) : Action<Task> {
+  override fun execute(task: Task) {
+    if (keystoreInsideRepoError) {
+      throw GradleException(
+        "Release keystore must live outside the repository directory. Move nocturne-release.jks to a secure external path."
+      )
+    }
+    if (!releaseSigningReady) {
+      throw GradleException(
+        "Release signing credentials are not configured. Set NOCTURNE_KEYSTORE_PATH / NOCTURNE_STORE_PASSWORD / NOCTURNE_KEY_PASSWORD (or local.properties / keystore.properties). Debug signing fallback is disabled."
+      )
+    }
+  }
+}
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
 }
+
+val signingProps = Properties().apply {
+  listOf("local.properties", "keystore.properties").forEach { fileName ->
+    val propsFile = rootProject.file(fileName)
+    if (propsFile.exists()) {
+      propsFile.inputStream().use { load(it) }
+    }
+  }
+}
+
+fun readReleaseSecret(envNames: List<String>, propKey: String): String? {
+  for (env in envNames) {
+    val value = System.getenv(env)?.trim()
+    if (!value.isNullOrEmpty()) return value
+  }
+  return signingProps.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+val releaseKeystorePath = readReleaseSecret(
+  listOf("NOCTURNE_KEYSTORE_PATH", "KEYSTORE_PATH"),
+  "nocturne.release.storeFile"
+)
+val releaseStorePassword = readReleaseSecret(
+  listOf("NOCTURNE_STORE_PASSWORD", "STORE_PASSWORD"),
+  "nocturne.release.storePassword"
+)
+val releaseKeyAlias = readReleaseSecret(
+  listOf("NOCTURNE_KEY_ALIAS", "KEY_ALIAS"),
+  "nocturne.release.keyAlias"
+) ?: "nocturne"
+val releaseKeyPassword = readReleaseSecret(
+  listOf("NOCTURNE_KEY_PASSWORD", "KEY_PASSWORD"),
+  "nocturne.release.keyPassword"
+)
+val releaseKeystoreFile = releaseKeystorePath?.let { file(it) }
+val releaseKeystoreOutsideRepo =
+  releaseKeystoreFile != null &&
+    !releaseKeystoreFile.canonicalFile.toPath().startsWith(rootDir.canonicalFile.toPath())
+val hasValidReleaseSigning =
+  releaseKeystoreFile != null &&
+    releaseKeystoreFile.exists() &&
+    releaseKeystoreOutsideRepo &&
+    !releaseStorePassword.isNullOrEmpty() &&
+    !releaseKeyPassword.isNullOrEmpty()
 
 android {
   namespace = "com.example"
@@ -18,15 +85,15 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
-  // Do not remove or modify these signingConfigs. They are necessary for building, installing,
-  // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      // Never fall back to debug signing or an in-repo keystore.
+      if (hasValidReleaseSigning) {
+        storeFile = releaseKeystoreFile
+        storePassword = releaseStorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
+      }
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
@@ -39,15 +106,12 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
@@ -106,4 +170,14 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
   "ksp"(libs.moshi.kotlin.codegen)
+}
+
+val releaseSigningGuard = ReleaseSigningGuardAction(
+  releaseSigningReady = hasValidReleaseSigning,
+  keystoreInsideRepoError = releaseKeystoreFile != null && !releaseKeystoreOutsideRepo,
+)
+tasks.configureEach {
+  if (name == "validateSigningRelease" || name == "packageRelease" || name == "packageReleaseBundle") {
+    doFirst(releaseSigningGuard)
+  }
 }

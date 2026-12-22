@@ -79,9 +79,14 @@ fun nocturneEditorialContentPadding(
     horizontal: Dp = NocturneTheme.spacing.screenMargin,
     top: Dp = NocturneTheme.spacing.sm,
     bottom: Dp = NocturneTheme.spacing.xl,
-    extraBottom: Dp = 0.dp
+    extraBottom: Dp = 0.dp,
+    includeNavBarInset: Boolean = true
 ): PaddingValues {
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBottom = if (includeNavBarInset) {
+        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    } else {
+        0.dp
+    }
     return PaddingValues(
         start = horizontal,
         top = top,

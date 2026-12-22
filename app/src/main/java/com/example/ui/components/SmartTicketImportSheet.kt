@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -56,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -68,15 +70,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.DestinationSuggestion
 import com.example.data.model.ExtractedTicket
+import com.example.data.model.FieldExtractionConfidence
 import com.example.data.model.JourneyEntity
+import com.example.data.model.TicketExtractionMethod
 import com.example.data.repository.RoutingRepository
 import com.example.data.ticket.TicketImportManager
 import com.example.data.ticket.TicketImportResult
+import com.example.data.ticket.TicketImportSourceType
 import com.example.engine.GeoMath
 import com.example.engine.TicketParser
 import com.example.ui.theme.NocturneNumericTypography
 import com.example.ui.theme.NocturneTheme
+import com.example.ui.viewmodel.TicketImportUiState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -97,22 +105,44 @@ fun SmartTicketImportSheet(
     onLookupDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
     initialSharedText: String? = null,
     initialSharedUri: Uri? = null,
-    initialSharedMime: String? = null
+    initialSharedMime: String? = null,
+    importState: TicketImportUiState? = null,
+    onRequestPickPdf: (() -> Unit)? = null,
+    onRequestPickImage: (() -> Unit)? = null,
+    onRawTextChange: ((String) -> Unit)? = null,
+    onExtractText: ((String) -> Unit)? = null,
+    onBackToInput: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val colors = NocturneTheme.colors
     val clipboardManager = LocalClipboardManager.current
 
-    var isProcessing by remember { mutableStateOf(false) }
-    var importErrorMessage by remember { mutableStateOf<String?>(null) }
-    var extractedTicket by remember { mutableStateOf<ExtractedTicket?>(null) }
-    var rawInputText by remember { mutableStateOf(initialSharedText ?: "") }
+    var localIsProcessing by remember { mutableStateOf(false) }
+    var localStatusMessage by remember { mutableStateOf<String?>(null) }
+    var localImportErrorMessage by remember { mutableStateOf<String?>(null) }
+    var localExtractedTicket by remember { mutableStateOf<ExtractedTicket?>(null) }
+    var localRawInputText by remember { mutableStateOf(initialSharedText ?: "") }
     var showOverwriteDialog by remember { mutableStateOf(false) }
+
+    val isViewModelDriven = importState != null
+    val isProcessing = importState?.isProcessing ?: localIsProcessing
+    val processingStatusMessage = importState?.statusMessage ?: localStatusMessage
+    val importErrorMessage = if (isViewModelDriven) importState?.errorMessage else localImportErrorMessage
+    val extractedTicket = if (isViewModelDriven) importState?.extractedTicket else localExtractedTicket
+    val rawInputText = if (isViewModelDriven) importState!!.rawInputText else localRawInputText
 
     // Editable Draft Review Fields — kept distinct from confirmed journey state until explicit confirmation
     var editedDestination by remember { mutableStateOf("") }
     var editedOrigin by remember { mutableStateOf("") }
+    var editedBoardingPoint by remember { mutableStateOf("") }
+    var editedJourneyDate by remember { mutableStateOf("") }
+    var editedDepartureTime by remember { mutableStateOf("") }
+    var editedTrainName by remember { mutableStateOf("") }
+    var editedBusType by remember { mutableStateOf("") }
+    var editedSeatNumber by remember { mutableStateOf("") }
+    var editedServiceNumber by remember { mutableStateOf("") }
+    var editedOperator by remember { mutableStateOf("") }
     var editedMode by remember { mutableStateOf("BUS") }
     var editedPnr by remember { mutableStateOf("") }
     var editedScheduledTime by remember { mutableStateOf("") }
@@ -122,12 +152,19 @@ fun SmartTicketImportSheet(
     var coordSourceNote by remember { mutableStateOf<String?>(null) }
     var isLookingUpCoords by remember { mutableStateOf(false) }
     var coordLookupMessage by remember { mutableStateOf<String?>(null) }
+    var lastAppliedTicket by remember { mutableStateOf<ExtractedTicket?>(null) }
 
-    fun applyParsedTicket(res: ExtractedTicket) {
-        importErrorMessage = null
-        extractedTicket = res
+    fun populateDraftFields(res: ExtractedTicket) {
         editedDestination = res.destination ?: ""
-        editedOrigin = res.origin ?: ""
+        editedOrigin = res.origin ?: res.boardingPoint ?: ""
+        editedBoardingPoint = res.boardingPoint ?: ""
+        editedJourneyDate = res.journeyDateStr ?: ""
+        editedDepartureTime = res.departureTimeStr ?: ""
+        editedTrainName = res.trainName ?: ""
+        editedBusType = res.busType ?: ""
+        editedSeatNumber = res.seatNumber ?: ""
+        editedServiceNumber = res.serviceNumber ?: ""
+        editedOperator = res.operator ?: ""
         editedMode = res.transportMode
         editedPnr = res.pnr ?: ""
         editedScheduledTime = res.scheduledArrivalTimeStr ?: ""
@@ -145,66 +182,116 @@ fun SmartTicketImportSheet(
         }
     }
 
-    fun handleImportResult(result: TicketImportResult) {
+    fun applyParsedTicket(res: ExtractedTicket) {
+        localImportErrorMessage = null
+        localExtractedTicket = res
+        lastAppliedTicket = res
+        populateDraftFields(res)
+    }
+
+    fun handleLocalImportResult(result: TicketImportResult) {
         when (result) {
             is TicketImportResult.Success -> applyParsedTicket(result.ticket)
             is TicketImportResult.Failure -> {
-                importErrorMessage = result.message
-                extractedTicket = null
+                localImportErrorMessage = result.message
+                localExtractedTicket = null
             }
         }
     }
 
-    // Handle shared text or shared PDF/Image URI from Android Share Sheet
-    LaunchedEffect(initialSharedText, initialSharedUri, initialSharedMime) {
+    // Populate draft fields once whenever ViewModel delivers a new ExtractedTicket instance
+    // without clearing user edits across unrelated recompositions.
+    LaunchedEffect(extractedTicket) {
+        if (extractedTicket != null && extractedTicket !== lastAppliedTicket) {
+            lastAppliedTicket = extractedTicket
+            populateDraftFields(extractedTicket)
+        } else if (extractedTicket == null) {
+            lastAppliedTicket = null
+        }
+    }
+
+    // Standalone Compose test support when ViewModel state is not wired
+    LaunchedEffect(isViewModelDriven, initialSharedText, initialSharedUri, initialSharedMime) {
+        if (isViewModelDriven) return@LaunchedEffect
         if (!initialSharedText.isNullOrBlank()) {
             applyParsedTicket(TicketImportManager.extractFromText(initialSharedText))
         } else if (initialSharedUri != null) {
-            isProcessing = true
-            importErrorMessage = null
+            val appCtx = context.applicationContext
+            TicketImportManager.tryTakePersistableReadPermission(appCtx, initialSharedUri)
+            localIsProcessing = true
+            localStatusMessage = "Preparing selected ticket file..."
+            localImportErrorMessage = null
             try {
-                val resolvedMime = initialSharedMime ?: context.contentResolver.getType(initialSharedUri) ?: ""
-                val result = if (resolvedMime.contains("pdf", ignoreCase = true) ||
-                    initialSharedUri.toString().endsWith(".pdf", ignoreCase = true)
-                ) {
-                    TicketImportManager.extractFromPdfResult(context, initialSharedUri)
-                } else {
-                    TicketImportManager.extractFromImageResult(context, initialSharedUri)
+                val stagedRes = withContext(Dispatchers.IO) {
+                    TicketImportManager.prepareStagedTicketFile(appCtx, initialSharedUri, null, initialSharedMime)
                 }
-                handleImportResult(result)
+                val staged = stagedRes.getOrElse { err ->
+                    localImportErrorMessage = err.message ?: "Unable to read shared ticket."
+                    localExtractedTicket = null
+                    return@LaunchedEffect
+                }
+                localStatusMessage = "Reading ticket on-device..."
+                handleLocalImportResult(TicketImportManager.extractFromStagedFileResult(appCtx, staged))
             } finally {
-                isProcessing = false
+                localIsProcessing = false
+                localStatusMessage = null
             }
         }
     }
 
-    val pdfPickerLauncher = rememberLauncherForActivityResult(
+    val fallbackPdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
+            val appCtx = context.applicationContext
+            TicketImportManager.tryTakePersistableReadPermission(appCtx, uri)
             scope.launch {
-                isProcessing = true
-                importErrorMessage = null
+                localIsProcessing = true
+                localStatusMessage = "Preparing selected ticket file..."
+                localImportErrorMessage = null
                 try {
-                    handleImportResult(TicketImportManager.extractFromPdfResult(context, uri))
+                    val stagedRes = withContext(Dispatchers.IO) {
+                        TicketImportManager.prepareStagedTicketFile(appCtx, uri, TicketImportSourceType.PDF)
+                    }
+                    val staged = stagedRes.getOrElse { err ->
+                        localImportErrorMessage = err.message ?: "Unable to open selected PDF."
+                        localExtractedTicket = null
+                        return@launch
+                    }
+                    localStatusMessage = "Reading ticket on-device..."
+                    handleLocalImportResult(TicketImportManager.extractFromStagedFileResult(appCtx, staged))
                 } finally {
-                    isProcessing = false
+                    localIsProcessing = false
+                    localStatusMessage = null
                 }
             }
         }
     }
 
-    val imagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+    val fallbackImagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
+            val appCtx = context.applicationContext
+            TicketImportManager.tryTakePersistableReadPermission(appCtx, uri)
             scope.launch {
-                isProcessing = true
-                importErrorMessage = null
+                localIsProcessing = true
+                localStatusMessage = "Preparing selected ticket image..."
+                localImportErrorMessage = null
                 try {
-                    handleImportResult(TicketImportManager.extractFromImageResult(context, uri))
+                    val stagedRes = withContext(Dispatchers.IO) {
+                        TicketImportManager.prepareStagedTicketFile(appCtx, uri, TicketImportSourceType.IMAGE)
+                    }
+                    val staged = stagedRes.getOrElse { err ->
+                        localImportErrorMessage = err.message ?: "Unable to open selected image."
+                        localExtractedTicket = null
+                        return@launch
+                    }
+                    localStatusMessage = "Reading ticket on-device..."
+                    handleLocalImportResult(TicketImportManager.extractFromStagedFileResult(appCtx, staged))
                 } finally {
-                    isProcessing = false
+                    localIsProcessing = false
+                    localStatusMessage = null
                 }
             }
         }
@@ -278,7 +365,7 @@ fun SmartTicketImportSheet(
                         CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(34.dp))
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
-                            text = "Reading ticket on-device...",
+                            text = processingStatusMessage ?: "Reading ticket on-device...",
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.ink
                         )
@@ -316,8 +403,12 @@ fun SmartTicketImportSheet(
                             .weight(1f)
                             .heightIn(min = 84.dp)
                             .clickable(role = Role.Button) {
-                                importErrorMessage = null
-                                pdfPickerLauncher.launch(arrayOf("application/pdf"))
+                                localImportErrorMessage = null
+                                if (onRequestPickPdf != null) {
+                                    onRequestPickPdf()
+                                } else {
+                                    fallbackPdfPickerLauncher.launch(arrayOf("application/pdf"))
+                                }
                             }
                             .testTag("import_pdf_button")
                     ) {
@@ -354,8 +445,14 @@ fun SmartTicketImportSheet(
                             .weight(1f)
                             .heightIn(min = 84.dp)
                             .clickable(role = Role.Button) {
-                                importErrorMessage = null
-                                imagePickerLauncher.launch("image/*")
+                                localImportErrorMessage = null
+                                if (onRequestPickImage != null) {
+                                    onRequestPickImage()
+                                } else {
+                                    fallbackImagePickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
                             }
                             .testTag("import_image_button")
                     ) {
@@ -392,8 +489,12 @@ fun SmartTicketImportSheet(
                 OutlinedTextField(
                     value = rawInputText,
                     onValueChange = {
-                        rawInputText = it
-                        importErrorMessage = null
+                        if (onRawTextChange != null) {
+                            onRawTextChange(it)
+                        } else {
+                            localRawInputText = it
+                            localImportErrorMessage = null
+                        }
                     },
                     placeholder = {
                         Text(
@@ -426,8 +527,12 @@ fun SmartTicketImportSheet(
                         onClick = {
                             val clip = clipboardManager.getText()?.text
                             if (!clip.isNullOrBlank()) {
-                                rawInputText = clip
-                                importErrorMessage = null
+                                if (onRawTextChange != null) {
+                                    onRawTextChange(clip)
+                                } else {
+                                    localRawInputText = clip
+                                    localImportErrorMessage = null
+                                }
                             } else {
                                 Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
                             }
@@ -440,10 +545,12 @@ fun SmartTicketImportSheet(
                     NocturneButton(
                         text = "Extract details",
                         onClick = {
-                            if (rawInputText.isNotBlank()) {
+                            if (onExtractText != null) {
+                                onExtractText(rawInputText)
+                            } else if (rawInputText.isNotBlank()) {
                                 applyParsedTicket(TicketImportManager.extractFromText(rawInputText))
                             } else {
-                                importErrorMessage = "Paste booking text or choose a PDF/image file first."
+                                localImportErrorMessage = "Paste booking text or choose a PDF/image file first."
                             }
                         },
                         icon = Icons.Default.Check,
@@ -458,10 +565,12 @@ fun SmartTicketImportSheet(
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SampleTicketChip(label = "IRCTC Train") {
-                        rawInputText = "PNR: 452-9182341 Train: 12631 Nellai Superfast Express\nFrom: Chennai Central (MAS) To: Tirunelveli Junction (TEN)\nDeparture: 20:10 Scheduled Arrival: 06:40 Berth: S3-45"
+                        val sample = "PNR: 452-9182341 Train: 12631 Nellai Superfast Express\nFrom: Chennai Central (MAS) To: Tirunelveli Junction (TEN)\nDeparture: 20:10 Scheduled Arrival: 06:40 Berth: S3-45"
+                        if (onRawTextChange != null) onRawTextChange(sample) else localRawInputText = sample
                     }
                     SampleTicketChip(label = "Intercity Bus") {
-                        rawInputText = "KPN Travels Ticket #KP-99214\nOrigin: Bangalore City (SBC) Destination: Madurai Junction\nBoarding: Madiwala 22:15 Scheduled Drop: 05:30 AC Sleeper"
+                        val sample = "KPN Travels Ticket #KP-99214\nOrigin: Bangalore City (SBC) Destination: Madurai Junction\nBoarding: Madiwala 22:15 Scheduled Drop: 05:30 AC Sleeper"
+                        if (onRawTextChange != null) onRawTextChange(sample) else localRawInputText = sample
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
@@ -469,16 +578,52 @@ fun SmartTicketImportSheet(
                 // Step 2: Explicit Draft Extraction Verification Screen
                 val ticket = extractedTicket!!
                 val confPercent = (ticket.confidenceScore * 100).toInt()
-                val isHighConfidence = confPercent >= 70 && ticket.ambiguousFields.isEmpty()
+                val isHighConfidence = confPercent >= 75 && ticket.ambiguousFields.isEmpty()
+                val isUnreliable = confPercent < 50 || (ticket.destination.isNullOrBlank() && ticket.origin.isNullOrBlank())
+                val methodTag = when (ticket.extractionMethod) {
+                    TicketExtractionMethod.PDF_NATIVE_TEXT -> "PDF text"
+                    TicketExtractionMethod.PDF_OCR -> "PDF OCR"
+                    TicketExtractionMethod.PDF_HYBRID -> "Hybrid PDF + OCR"
+                    TicketExtractionMethod.IMAGE_OCR -> "Image OCR"
+                    TicketExtractionMethod.TEXT_INPUT -> "Text parse"
+                }
 
                 StatusLine(
                     text = buildString {
-                        append("Extracted draft ($confPercent% match)")
+                        append(
+                            when {
+                                isUnreliable -> "Low confidence ($confPercent% match) · Needs manual review · $methodTag"
+                                isHighConfidence -> "Extracted draft ($confPercent% match) · $methodTag"
+                                else -> "Partial match ($confPercent% match) · Confirm uncertain fields · $methodTag"
+                            }
+                        )
                         ticket.operator?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
                     },
-                    tone = if (isHighConfidence) NocturneTone.INFO else NocturneTone.WARNING,
+                    tone = when {
+                        isUnreliable -> NocturneTone.WARNING
+                        isHighConfidence -> NocturneTone.INFO
+                        else -> NocturneTone.WARNING
+                    },
                     testTag = "ticket_extraction_confidence_status"
                 )
+
+                if (isUnreliable) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    StatusLine(
+                        text = "Readable text was detected, but reliable journey details could not be confirmed. Verify destination, boarding point, date, and departure time below.",
+                        tone = NocturneTone.WARNING,
+                        testTag = "ticket_unreliable_extraction_status"
+                    )
+                }
+
+                ticket.diagnosticSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.muted
+                    )
+                }
 
                 if (ticket.ambiguousFields.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -488,13 +633,29 @@ fun SmartTicketImportSheet(
                     )
                 }
 
+                fun fieldStatusLabel(fieldKey: String, value: String, fallbackLabel: String): Pair<String, Color> {
+                    if (value.isBlank()) return "$fallbackLabel (missing)" to colors.warnText
+                    return when (ticket.fieldConfidence[fieldKey]) {
+                        FieldExtractionConfidence.AMBIGUOUS -> "$fallbackLabel (uncertain — verify conflict)" to colors.warnText
+                        FieldExtractionConfidence.PARTIAL -> "$fallbackLabel (estimated — confirm required)" to colors.warnText
+                        FieldExtractionConfidence.HIGH -> "$fallbackLabel (confirmed)" to colors.okText
+                        else -> fallbackLabel to colors.muted
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(14.dp))
 
                 // Editable Destination
+                val isDestMissing = editedDestination.isBlank()
+                val destStatus = if (isDestMissing) {
+                    "Destination station / drop-off (required — missing)" to colors.warnText
+                } else {
+                    fieldStatusLabel("destination", editedDestination, "Destination station / drop-off")
+                }
                 Text(
-                    text = "Destination station / drop-off (extracted — confirm)",
+                    text = destStatus.first,
                     style = MaterialTheme.typography.labelMedium,
-                    color = colors.muted
+                    color = destStatus.second
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 OutlinedTextField(
@@ -510,6 +671,7 @@ fun SmartTicketImportSheet(
                             coordSourceNote = null
                         }
                     },
+                    isError = isDestMissing,
                     placeholder = { Text("e.g. Tirunelveli Junction", color = colors.muted) },
                     singleLine = true,
                     shape = RoundedCornerShape(NocturneTheme.radius.sm),
@@ -646,11 +808,12 @@ fun SmartTicketImportSheet(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Editable Origin
+                // Editable Origin & Boarding Point
+                val originLabel = fieldStatusLabel("origin", editedOrigin, "Origin city / station")
                 Text(
-                    text = "Origin / boarding point (optional)",
+                    text = originLabel.first,
                     style = MaterialTheme.typography.labelMedium,
-                    color = colors.muted
+                    color = originLabel.second
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 OutlinedTextField(
@@ -662,6 +825,188 @@ fun SmartTicketImportSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("ticket_edit_origin"),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.border,
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink
+                    )
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                val boardingLabel = fieldStatusLabel("boardingPoint", editedBoardingPoint, "Boarding point")
+                Text(
+                    text = boardingLabel.first,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = boardingLabel.second
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = editedBoardingPoint,
+                    onValueChange = { editedBoardingPoint = it },
+                    placeholder = { Text("e.g. East Tambaram / Koyambedu", color = colors.muted) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ticket_edit_boarding_point"),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.border,
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink
+                    )
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Journey Date & Departure Time
+                val dateInvalid = editedJourneyDate.isNotBlank() &&
+                    TicketParser.normalizeAndValidateDate(editedJourneyDate) == null
+                val depTimeInvalid = editedDepartureTime.isNotBlank() &&
+                    !TicketParser.isValidTimeString(editedDepartureTime)
+                val dateStatus = if (dateInvalid) {
+                    "Journey date (invalid)" to colors.dangerText
+                } else {
+                    fieldStatusLabel("journeyDate", editedJourneyDate, "Journey date")
+                }
+                val depStatus = if (depTimeInvalid) {
+                    "Departure (invalid)" to colors.dangerText
+                } else {
+                    fieldStatusLabel("departureTime", editedDepartureTime, "Departure time")
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = dateStatus.first,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = dateStatus.second
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = editedJourneyDate,
+                            onValueChange = { editedJourneyDate = it },
+                            isError = dateInvalid,
+                            placeholder = { Text("e.g. 20-Dec-2026", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_journey_date"),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
+                            )
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = depStatus.first,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = depStatus.second
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = editedDepartureTime,
+                            onValueChange = { editedDepartureTime = it },
+                            isError = depTimeInvalid,
+                            placeholder = { Text("e.g. 20:10", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_departure_time"),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Train / Service Name & Number
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1.3f)) {
+                        Text(
+                            text = "Train / service name",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.muted
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = editedTrainName,
+                            onValueChange = { editedTrainName = it },
+                            placeholder = { Text("e.g. Nellai Express", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_train_name"),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
+                            )
+                        )
+                    }
+                    Column(modifier = Modifier.weight(0.7f)) {
+                        Text(
+                            text = "Train / bus #",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.muted
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = editedServiceNumber,
+                            onValueChange = { editedServiceNumber = it },
+                            placeholder = { Text("e.g. 12631", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_service_number"),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Operator
+                Text(
+                    text = "Operator / carrier",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.muted
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = editedOperator,
+                    onValueChange = { editedOperator = it },
+                    placeholder = { Text("e.g. Indian Railways / IRCTC", color = colors.muted) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ticket_edit_operator"),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = colors.accent,
                         unfocusedBorderColor = colors.border,
@@ -702,6 +1047,63 @@ fun SmartTicketImportSheet(
                                 color = if (isSel) colors.primaryActionFg else colors.ink
                             )
                         }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Bus Type & Seat / Berth Number
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1.3f)) {
+                        Text(
+                            text = "Bus type / coach",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.muted
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = editedBusType,
+                            onValueChange = { editedBusType = it },
+                            placeholder = { Text("e.g. A/C Sleeper (2+1)", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_bus_type"),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
+                            )
+                        )
+                    }
+                    Column(modifier = Modifier.weight(0.7f)) {
+                        Text(
+                            text = "Seat / berth",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.muted
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = editedSeatNumber,
+                            onValueChange = { editedSeatNumber = it },
+                            placeholder = { Text("e.g. 4A", color = colors.muted) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(NocturneTheme.radius.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ticket_edit_seat"),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                                focusedTextColor = colors.ink,
+                                unfocusedTextColor = colors.ink
+                            )
+                        )
                     }
                 }
 
@@ -823,8 +1225,17 @@ fun SmartTicketImportSheet(
                             Toast.makeText(context, "Look up or enter valid destination coordinates first", Toast.LENGTH_LONG).show()
                             return@NocturneButton
                         }
+                        if (dateInvalid) {
+                            Toast.makeText(context, "Enter a valid journey date or clear the field", Toast.LENGTH_LONG).show()
+                            return@NocturneButton
+                        }
+                        if (depTimeInvalid) {
+                            Toast.makeText(context, "Enter a valid departure time or clear the field", Toast.LENGTH_LONG).show()
+                            return@NocturneButton
+                        }
                         val resolvedEpochMs = if (editedScheduledTime.isNotBlank()) {
-                            TicketParser.parseTimeToTimestamp(editedScheduledTime) ?: ticket.scheduledArrivalEpochMs
+                            TicketParser.parseTimeToTimestamp(editedScheduledTime, editedJourneyDate.ifBlank { null })
+                                ?: ticket.scheduledArrivalEpochMs
                         } else {
                             null
                         }
@@ -836,7 +1247,7 @@ fun SmartTicketImportSheet(
                                 editedDestination = editedDestination,
                                 destLat = resolvedLat!!,
                                 destLon = resolvedLon!!,
-                                editedOrigin = editedOrigin,
+                                editedOrigin = editedBoardingPoint.ifBlank { editedOrigin },
                                 editedMode = editedMode,
                                 editedPnr = editedPnr,
                                 editedBufferMinutes = editedBufferMinutes,
@@ -855,8 +1266,12 @@ fun SmartTicketImportSheet(
                 NocturneButton(
                     text = "Back to input",
                     onClick = {
-                        extractedTicket = null
-                        importErrorMessage = null
+                        if (onBackToInput != null) {
+                            onBackToInput()
+                        } else {
+                            localExtractedTicket = null
+                            localImportErrorMessage = null
+                        }
                     },
                     isSecondary = true,
                     minHeight = 48.dp,
@@ -894,8 +1309,17 @@ fun SmartTicketImportSheet(
                             Toast.makeText(context, "Valid destination coordinates required", Toast.LENGTH_LONG).show()
                             return@TextButton
                         }
+                        if (editedJourneyDate.isNotBlank() && TicketParser.normalizeAndValidateDate(editedJourneyDate) == null) {
+                            Toast.makeText(context, "Enter a valid journey date or clear the field", Toast.LENGTH_LONG).show()
+                            return@TextButton
+                        }
+                        if (editedDepartureTime.isNotBlank() && !TicketParser.isValidTimeString(editedDepartureTime)) {
+                            Toast.makeText(context, "Enter a valid departure time or clear the field", Toast.LENGTH_LONG).show()
+                            return@TextButton
+                        }
                         val resolvedEpochMs = if (editedScheduledTime.isNotBlank()) {
-                            TicketParser.parseTimeToTimestamp(editedScheduledTime) ?: extractedTicket?.scheduledArrivalEpochMs
+                            TicketParser.parseTimeToTimestamp(editedScheduledTime, editedJourneyDate.ifBlank { null })
+                                ?: extractedTicket?.scheduledArrivalEpochMs
                         } else {
                             null
                         }
@@ -903,7 +1327,7 @@ fun SmartTicketImportSheet(
                             editedDestination = editedDestination,
                             destLat = lat,
                             destLon = lon,
-                            editedOrigin = editedOrigin,
+                            editedOrigin = editedBoardingPoint.ifBlank { editedOrigin },
                             editedMode = editedMode,
                             editedPnr = editedPnr,
                             editedBufferMinutes = editedBufferMinutes,
@@ -936,11 +1360,21 @@ fun SmartTicketImportSheet(
     }
 }
 
+private val GENERIC_PRESET_STOPWORDS = setOf(
+    "railway", "station", "railway station", "bus", "bus stand", "bus stop",
+    "stand", "stop", "junction", "terminus", "terminal", "central", "city",
+    "airport", "until", "before", "after", "opposite", "near"
+)
+
 private fun resolvePresetDestination(name: String): DestinationSuggestion? {
     val lower = name.trim().lowercase()
-    if (lower.isEmpty()) return null
-    return RoutingRepository.PRESET_TRANSIT_STATIONS.firstOrNull {
-        it.name.lowercase().contains(lower) || lower.contains(it.name.lowercase())
+    if (lower.length < 4 || lower in GENERIC_PRESET_STOPWORDS) return null
+    return RoutingRepository.PRESET_TRANSIT_STATIONS.firstOrNull { preset ->
+        val presetLower = preset.name.lowercase()
+        presetLower == lower ||
+            presetLower.startsWith("$lower ") ||
+            presetLower.startsWith("$lower,") ||
+            lower.contains(presetLower)
     }
 }
 

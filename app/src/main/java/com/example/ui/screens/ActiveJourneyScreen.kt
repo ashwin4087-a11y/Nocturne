@@ -132,6 +132,7 @@ fun ActiveJourneyScreen(
         originName: String?
     ) -> Unit)? = null,
     onLookupTicketDestination: (suspend (String) -> Result<DestinationSuggestion?>)? = null,
+    onOpenTicketImport: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -250,7 +251,7 @@ fun ActiveJourneyScreen(
     }
 
     var isSheetExpanded by rememberSaveable { mutableStateOf(false) }
-    var showTicketSheet by remember { mutableStateOf(false) }
+    var showTicketSheet by rememberSaveable { mutableStateOf(false) }
 
     // Dynamically measure floating chrome so map controls and attribution never overlap banners or sheet
     var topChromeHeightPx by remember { mutableIntStateOf(0) }
@@ -644,10 +645,16 @@ fun ActiveJourneyScreen(
                             testTag = "terminate_journey_button",
                             modifier = Modifier.weight(1f)
                         )
-                        if (onConfirmImportedTicket != null) {
+                        if (onConfirmImportedTicket != null || onOpenTicketImport != null) {
                             NocturneButton(
                                 text = "Ticket",
-                                onClick = { showTicketSheet = true },
+                                onClick = {
+                                    if (onOpenTicketImport != null) {
+                                        onOpenTicketImport()
+                                    } else {
+                                        showTicketSheet = true
+                                    }
+                                },
                                 isSecondary = true,
                                 icon = Icons.Default.Add,
                                 minHeight = 48.dp,
@@ -660,7 +667,7 @@ fun ActiveJourneyScreen(
             }
         }
 
-        if (showTicketSheet && onConfirmImportedTicket != null) {
+        if (onOpenTicketImport == null && showTicketSheet && onConfirmImportedTicket != null) {
             SmartTicketImportSheet(
                 activeJourney = journey,
                 defaultBufferMinutes = defaultBufferMinutes,

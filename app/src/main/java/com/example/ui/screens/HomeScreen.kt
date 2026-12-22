@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,11 +92,12 @@ fun HomeScreen(
     initialSharedTicketUri: android.net.Uri? = null,
     initialSharedTicketMime: String? = null,
     onSharedTicketConsumed: () -> Unit = {},
+    onOpenTicketImport: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = NocturneTheme.colors
     val spacing = NocturneTheme.spacing
-    var showTicketSheet by remember { mutableStateOf(false) }
+    var showTicketSheet by rememberSaveable { mutableStateOf(false) }
     val pendingReadinessCount = readinessItems.count { !it.isReady && !it.isOptional }
 
     LaunchedEffect(initialSharedTicketText, initialSharedTicketUri) {
@@ -104,7 +107,11 @@ fun HomeScreen(
     }
 
     NocturneScreenScaffoldBackground(modifier = modifier.fillMaxSize()) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+        ) {
             NocturneScreenTopBar(
                 title = "Nocturne",
                 leadingContent = {
@@ -163,7 +170,8 @@ fun HomeScreen(
                 contentPadding = nocturneEditorialContentPadding(
                     horizontal = spacing.screenMargin,
                     top = 6.dp,
-                    bottom = 24.dp
+                    bottom = 24.dp,
+                    includeNavBarInset = false
                 )
             ) {
                 // Conditional Pre-Flight Readiness Notice (appears only when setup actions remain)
@@ -235,11 +243,17 @@ fun HomeScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        if (onConfirmImportedTicket != null) {
+                        if (onConfirmImportedTicket != null || onOpenTicketImport != null) {
                             Spacer(modifier = Modifier.height(10.dp))
                             NocturneButton(
                                 text = "Import ticket (PDF, SMS, photo)",
-                                onClick = { showTicketSheet = true },
+                                onClick = {
+                                    if (onOpenTicketImport != null) {
+                                        onOpenTicketImport()
+                                    } else {
+                                        showTicketSheet = true
+                                    }
+                                },
                                 isSecondary = true,
                                 icon = Icons.Default.Add,
                                 minHeight = 48.dp,
@@ -285,7 +299,7 @@ fun HomeScreen(
             }
         }
 
-        if (showTicketSheet && onConfirmImportedTicket != null) {
+        if (onOpenTicketImport == null && showTicketSheet && onConfirmImportedTicket != null) {
             SmartTicketImportSheet(
                 activeJourney = activeJourney,
                 defaultBufferMinutes = defaultBufferMinutes,

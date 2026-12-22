@@ -4,6 +4,7 @@ import com.example.data.remote.road.OsrmApiClient
 import com.example.data.remote.road.OsrmApiService
 import com.example.engine.GeoMath
 import com.squareup.moshi.JsonDataException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -111,6 +112,8 @@ class OsrmRoadRoutingProvider(
             return Result.failure(IllegalStateException("Malformed OSRM route payload.", e))
         } catch (e: EOFException) {
             return Result.failure(IllegalStateException("Incomplete OSRM route response.", e))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             return Result.failure(IllegalStateException("OSRM road routing failed unexpectedly.", e))
         }

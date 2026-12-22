@@ -336,7 +336,11 @@ class LocationProviderTest {
             ).collect { received.add(it) }
         }
         Shadows.shadowOf(Looper.getMainLooper()).idle()
-        delay(20L)
+        repeat(20) {
+            if (shadowLm.requestLocationUpdateListeners.isNotEmpty()) return@repeat
+            delay(10L)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        }
 
         // Register listener confirmed; simulate GPS fix WITHOUT speed metadata
         @Suppress("DEPRECATION")

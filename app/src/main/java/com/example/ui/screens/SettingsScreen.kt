@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -107,7 +108,11 @@ fun SettingsScreen(
     val bgReady = readinessItems.firstOrNull { it.key == "BG_LOCATION" }?.isReady
 
     NocturneScreenScaffoldBackground(modifier = modifier.fillMaxSize()) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+        ) {
             NocturneScreenTopBar(
                 title = "Settings",
                 onBack = onBack,
@@ -123,7 +128,8 @@ fun SettingsScreen(
                         nocturneEditorialContentPadding(
                             horizontal = spacing.screenMargin,
                             top = 8.dp,
-                            bottom = 32.dp
+                            bottom = 24.dp,
+                            includeNavBarInset = false
                         )
                     )
             ) {

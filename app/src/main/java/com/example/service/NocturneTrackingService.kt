@@ -625,6 +625,10 @@ class NocturneTrackingService : Service() {
         if (dtMs !in 2_000L..120_000L) return 0.0
         if (accuracyMeters > 50f || prev.accuracyMeters > 50f) return 0.0
         val distKm = GeoMath.calculateDistanceKm(prev.lat, prev.lon, lat, lon)
+        val distMeters = distKm * 1000.0
+        // Suppress stationary GPS jitter smaller than horizontal uncertainty circle
+        val noiseFloorMeters = maxOf(12.0, maxOf(accuracyMeters, prev.accuracyMeters) * 0.75)
+        if (distMeters <= noiseFloorMeters) return 0.0
         val dtHours = dtMs / 3_600_000.0
         val speed = distKm / dtHours
         return if (GeoMath.isValidSpeed(speed)) speed else 0.0
@@ -738,9 +742,26 @@ class NocturneTrackingService : Service() {
         fix: RawLocationFix,
         receivedElapsedRealtime: Long
     ) {
+        if (!GeoMath.isValidCoordinate(fix.lat, fix.lon) || !GeoMath.isValidAccuracy(fix.accuracyMeters)) {
+            return
+        }
         val db = NocturneDatabase.getInstance(applicationContext)
         val journey = db.journeyDao().getActiveJourneyDirect() ?: return
         if (journey.status != JourneyStatus.ACTIVE) return
+
+        // Reject out-of-order or exact duplicate GPS timestamps once a real coordinate fix exists
+        val hasPreviousFixCoords = journey.lastKnownLat != null && journey.lastKnownLon != null
+        if (hasPreviousFixCoords && journey.lastFixTimestamp > 0L && fix.timestamp < journey.lastFixTimestamp) {
+            return
+        }
+        if (hasPreviousFixCoords &&
+            journey.lastFixTimestamp > 0L &&
+            fix.timestamp == journey.lastFixTimestamp &&
+            kotlin.math.abs(fix.lat - journey.lastKnownLat!!) < 1e-6 &&
+            kotlin.math.abs(fix.lon - journey.lastKnownLon!!) < 1e-6
+        ) {
+            return
+        }
 
         // Update monotonic fix timestamp & clear stale state on GPS recovery
         lastAcceptedFixElapsedRealtime = receivedElapsedRealtime
@@ -847,6 +868,20 @@ class NocturneTrackingService : Service() {
                 )
             ) {
                 startRealLocationUpdates(desiredProfile)
+            }
+        }
+
+        // Restore persisted deviation hysteresis state across process death if in-memory cache was cleared
+        if (ActiveRouteHolder.lastDeviationEvaluation == null && journey.deviationState.isNotBlank()) {
+            val restoredState = runCatching { RouteDeviationState.valueOf(journey.deviationState) }.getOrNull()
+            if (restoredState != null && restoredState != RouteDeviationState.UNAVAILABLE_GEOMETRY) {
+                ActiveRouteHolder.previousDeviationState = restoredState
+                if (restoredState == RouteDeviationState.CONFIRMED_DEVIATION) {
+                    ActiveRouteHolder.consecutiveDeviations = maxOf(
+                        ActiveRouteHolder.consecutiveDeviations,
+                        com.example.engine.RouteDeviationEvaluator.REQUIRED_CONSECUTIVE_FIXES
+                    )
+                }
             }
         }
 

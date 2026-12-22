@@ -10,6 +10,8 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,9 +35,11 @@ import com.example.data.model.ThemePreference
 import com.example.data.repository.JourneyRepository
 import com.example.data.repository.RoutingRepository
 import com.example.data.repository.UserSettingsRepository
+import com.example.data.ticket.TicketImportSourceType
 import com.example.routing.NominatimGeocodingProvider
 import com.example.routing.OsmRailProvider
 import com.example.routing.OsrmRoadRoutingProvider
+import com.example.ui.components.SmartTicketImportSheet
 import com.example.ui.screens.ActiveJourneyScreen
 import com.example.ui.screens.DestinationPickerScreen
 import com.example.ui.screens.HomeScreen
@@ -62,6 +66,10 @@ enum class ScreenState {
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val EXTRA_NAVIGATE_HOME = "EXTRA_NAVIGATE_HOME"
+    }
+
     private val viewModel: NocturneViewModel by viewModels {
         val app = application as? NocturneApplication
         val db = app?.database ?: NocturneDatabase.getInstance(applicationContext)
@@ -86,16 +94,29 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private var pendingSharedText by mutableStateOf<String?>(null)
-    private var pendingSharedUri by mutableStateOf<Uri?>(null)
-    private var pendingSharedMime by mutableStateOf<String?>(null)
+    private var navigateHomeNonce by mutableStateOf(0)
+
+    private val pdfPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        viewModel.handlePickedTicketUri(uri, TicketImportSourceType.PDF)
+    }
+
+    private val imagePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        viewModel.handlePickedTicketUri(uri, TicketImportSourceType.IMAGE)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        applyIncomingShareIntent(intent)
-        val isWarmLaunch = savedInstanceState != null || !pendingSharedText.isNullOrBlank() || pendingSharedUri != null
+        val hasIncomingShare = applyIncomingShareIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_NAVIGATE_HOME, false) == true) {
+            navigateHomeNonce++
+        }
+        val isWarmLaunch = savedInstanceState != null || hasIncomingShare
 
         setContent {
             val themePref by viewModel.themePreference.collectAsState()
@@ -147,13 +168,12 @@ class MainActivity : ComponentActivity() {
                     } else {
                         NocturneApp(
                             viewModel = viewModel,
-                            initialSharedTicketText = pendingSharedText,
-                            initialSharedTicketUri = pendingSharedUri,
-                            initialSharedTicketMime = pendingSharedMime,
-                            onSharedTicketConsumed = {
-                                pendingSharedText = null
-                                pendingSharedUri = null
-                                pendingSharedMime = null
+                            navigateHomeNonce = navigateHomeNonce,
+                            onRequestPickPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                            onRequestPickImage = {
+                                imagePickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
                             }
                         )
                     }
@@ -166,19 +186,31 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         applyIncomingShareIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_NAVIGATE_HOME, false)) {
+            navigateHomeNonce++
+        }
     }
 
-    private fun applyIncomingShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
+    private fun applyIncomingShareIntent(intent: Intent?): Boolean {
+        if (intent?.action != Intent.ACTION_SEND) return false
         val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
         val sharedUri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-        if (sharedText != null) {
-            pendingSharedText = sharedText
+        if (sharedText == null && sharedUri == null) return false
+        val sharedMime = if (sharedUri != null) {
+            intent.type ?: runCatching { contentResolver.getType(sharedUri) }.getOrNull()
+        } else {
+            null
         }
-        if (sharedUri != null) {
-            pendingSharedUri = sharedUri
-            pendingSharedMime = intent.type ?: contentResolver.getType(sharedUri)
+        if (!viewModel.isOnboardingCompleted()) {
+            viewModel.setOnboardingCompleted(true)
         }
+        navigateHomeNonce++
+        viewModel.handleIncomingShareTicket(
+            sharedText = sharedText,
+            sharedUri = sharedUri,
+            sharedMime = sharedMime
+        )
+        return true
     }
 
     override fun onResume() {
@@ -193,10 +225,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun NocturneApp(
     viewModel: NocturneViewModel,
-    initialSharedTicketText: String? = null,
-    initialSharedTicketUri: Uri? = null,
-    initialSharedTicketMime: String? = null,
-    onSharedTicketConsumed: () -> Unit = {}
+    navigateHomeNonce: Int = 0,
+    onRequestPickPdf: (() -> Unit)? = null,
+    onRequestPickImage: (() -> Unit)? = null
 ) {
     val activeJourney by viewModel.activeJourney.collectAsState()
     val activeJourneyRouteMeta by viewModel.activeJourneyRouteMeta.collectAsState()
@@ -210,6 +241,7 @@ fun NocturneApp(
     val isExactAlarmPermitted by viewModel.isExactAlarmPermitted.collectAsState()
     val trackingRecoveryNotice by viewModel.trackingRecoveryNotice.collectAsState()
     val isTrackingRunning by viewModel.isTrackingServiceRunning.collectAsState()
+    val ticketImportState by viewModel.ticketImportState.collectAsState()
 
     val initialScreen = if (viewModel.isOnboardingCompleted()) {
         if (activeJourney != null) ScreenState.ACTIVE_JOURNEY else ScreenState.HOME
@@ -217,7 +249,7 @@ fun NocturneApp(
         ScreenState.ONBOARDING
     }
 
-    var currentScreen by remember { mutableStateOf(initialScreen) }
+    var currentScreen by rememberSaveable { mutableStateOf(initialScreen) }
     var hasAutoRestoredActiveScreen by remember { mutableStateOf(activeJourney != null) }
 
     LaunchedEffect(activeJourney) {
@@ -235,11 +267,8 @@ fun NocturneApp(
         }
     }
 
-    LaunchedEffect(initialSharedTicketText, initialSharedTicketUri) {
-        if (!initialSharedTicketText.isNullOrBlank() || initialSharedTicketUri != null) {
-            if (!viewModel.isOnboardingCompleted()) {
-                viewModel.setOnboardingCompleted(true)
-            }
+    LaunchedEffect(navigateHomeNonce) {
+        if (navigateHomeNonce > 0 && viewModel.isOnboardingCompleted()) {
             currentScreen = ScreenState.HOME
         }
     }
@@ -297,10 +326,7 @@ fun NocturneApp(
                 onEndJourney = { viewModel.endJourney(completed = false) },
                 onConfirmImportedTicket = handleConfirmImportedTicket,
                 onLookupTicketDestination = handleLookupTicketDestination,
-                initialSharedTicketText = initialSharedTicketText,
-                initialSharedTicketUri = initialSharedTicketUri,
-                initialSharedTicketMime = initialSharedTicketMime,
-                onSharedTicketConsumed = onSharedTicketConsumed
+                onOpenTicketImport = { viewModel.openTicketImportSheet() }
             )
         }
 
@@ -357,7 +383,8 @@ fun NocturneApp(
                     },
                     isExactAlarmPermitted = isExactAlarmPermitted,
                     onConfirmImportedTicket = handleConfirmImportedTicket,
-                    onLookupTicketDestination = handleLookupTicketDestination
+                    onLookupTicketDestination = handleLookupTicketDestination,
+                    onOpenTicketImport = { viewModel.openTicketImportSheet() }
                 )
             } else {
                 HomeScreen(
@@ -374,7 +401,8 @@ fun NocturneApp(
                     onNavigateToSettings = { currentScreen = ScreenState.SETTINGS },
                     onEndJourney = {},
                     onConfirmImportedTicket = handleConfirmImportedTicket,
-                    onLookupTicketDestination = handleLookupTicketDestination
+                    onLookupTicketDestination = handleLookupTicketDestination,
+                    onOpenTicketImport = { viewModel.openTicketImportSheet() }
                 )
             }
         }
@@ -406,5 +434,24 @@ fun NocturneApp(
                 onTriggerTestAlarm = { viewModel.triggerTestAlarm() }
             )
         }
+    }
+
+    if (ticketImportState.isSheetOpen) {
+        SmartTicketImportSheet(
+            activeJourney = activeJourney,
+            defaultBufferMinutes = defaultBufferMinutes,
+            onLookupDestination = handleLookupTicketDestination,
+            importState = ticketImportState,
+            onRequestPickPdf = onRequestPickPdf,
+            onRequestPickImage = onRequestPickImage,
+            onRawTextChange = viewModel::onTicketRawTextChanged,
+            onExtractText = viewModel::extractTicketFromRawText,
+            onBackToInput = viewModel::backToTicketInput,
+            onDismiss = { viewModel.closeTicketImportSheet() },
+            onConfirmTicket = { destName, lat, lon, buffer, mode, pnr, schedMs, origin ->
+                viewModel.closeTicketImportSheet()
+                handleConfirmImportedTicket(destName, lat, lon, buffer, mode, pnr, schedMs, origin)
+            }
+        )
     }
 }

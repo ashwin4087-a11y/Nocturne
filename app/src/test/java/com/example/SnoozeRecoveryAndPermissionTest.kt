@@ -414,4 +414,38 @@ class SnoozeRecoveryAndPermissionTest {
             migrated.close()
         }
     }
+
+    @Test
+    fun `DEF-P10 readiness surfaces full-screen intent restriction and dangerously low alarm volume independently`(): Unit = runBlocking {
+        NocturneAlarmManager.fullScreenIntentCapabilityForTest = false
+        NocturneAlarmManager.alarmVolumeStatusForTest = com.example.service.AlarmVolumeStatus(
+            currentVolume = 1,
+            maxVolume = 15,
+            isDangerouslyLow = true
+        )
+
+        val vm = NocturneViewModel(
+            context = app,
+            journeyRepo = app.journeyRepository,
+            routingRepo = app.routingRepository,
+            settingsRepo = UserSettingsRepository(app)
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val fsiDenied = vm.readinessState.value.first { it.key == "FULL_SCREEN_INTENT" }
+        assertFalse(fsiDenied.isReady)
+        val volLow = vm.readinessState.value.first { it.key == "ALARM_VOLUME" }
+        assertFalse(volLow.isReady)
+        assertTrue(volLow.explanation.contains("1/15"))
+
+        NocturneAlarmManager.fullScreenIntentCapabilityForTest = true
+        NocturneAlarmManager.alarmVolumeStatusForTest = com.example.service.AlarmVolumeStatus(
+            currentVolume = 10,
+            maxVolume = 15,
+            isDangerouslyLow = false
+        )
+        vm.refreshReadiness()
+        assertTrue(vm.readinessState.value.first { it.key == "FULL_SCREEN_INTENT" }.isReady)
+        assertTrue(vm.readinessState.value.first { it.key == "ALARM_VOLUME" }.isReady)
+    }
 }

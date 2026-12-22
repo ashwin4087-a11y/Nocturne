@@ -5,6 +5,7 @@ import com.example.data.remote.geocoding.NominatimApiClient
 import com.example.data.remote.geocoding.NominatimApiService
 import com.example.data.remote.geocoding.NominatimPlaceDto
 import com.example.engine.GeoMath
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -65,6 +66,8 @@ class NominatimGeocodingProvider(
             return Result.failure(IOException("Geocoding request timed out. Try again or enter coordinates manually.", e))
         } catch (e: IOException) {
             return Result.failure(IOException("Network unavailable while searching OpenStreetMap Nominatim.", e))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             return Result.failure(IllegalStateException("Place search failed unexpectedly.", e))
         }

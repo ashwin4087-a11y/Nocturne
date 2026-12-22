@@ -1185,14 +1185,17 @@ private fun CorridorSelectionRow(
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.ink,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         if (isSelected) {
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = "Selected",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.accent
+                                color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }

@@ -6,6 +6,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
@@ -34,6 +36,12 @@ enum class AlarmScheduleStatus {
     FAILED
 }
 
+data class AlarmVolumeStatus(
+    val currentVolume: Int,
+    val maxVolume: Int,
+    val isDangerouslyLow: Boolean
+)
+
 object NocturneAlarmManager {
     private const val TAG = "NocturneAlarm"
     private const val ALARM_REQUEST_CODE = 4401
@@ -43,6 +51,12 @@ object NocturneAlarmManager {
     private var activeRingtone: Ringtone? = null
     private var activeVibrator: Vibrator? = null
     private var activeVibratorManagerHandle: Any? = null
+    private var activeAudioManager: AudioManager? = null
+    private var activeAudioFocusRequest: Any? = null
+
+    @VisibleForTesting
+    internal var hasActiveAudioFocusForTest: Boolean = false
+        private set
 
     @VisibleForTesting
     internal var vibratorProviderForTest: ((Context) -> Vibrator?)? = null
@@ -52,6 +66,12 @@ object NocturneAlarmManager {
 
     @VisibleForTesting
     internal var exactAlarmCapabilityForTest: Boolean? = null
+
+    @VisibleForTesting
+    internal var fullScreenIntentCapabilityForTest: Boolean? = null
+
+    @VisibleForTesting
+    internal var alarmVolumeStatusForTest: AlarmVolumeStatus? = null
 
     @VisibleForTesting
     internal var lastScheduledMethodForTest: String? = null
@@ -97,6 +117,49 @@ object NocturneAlarmManager {
             }
         } else {
             true
+        }
+    }
+
+    /**
+     * Authoritative runtime check for Android 14+ USE_FULL_SCREEN_INTENT AppOp access.
+     */
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        fullScreenIntentCapabilityForTest?.let { return it }
+        val appCtx = normalizeContext(context)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.canUseFullScreenIntent() == true
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    /**
+     * Read-only inspection of device STREAM_ALARM volume vs hardware max; never alters user volume.
+     */
+    fun getAlarmVolumeStatus(context: Context): AlarmVolumeStatus {
+        alarmVolumeStatusForTest?.let { return it }
+        val appCtx = normalizeContext(context)
+        return try {
+            val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audioManager != null) {
+                val cur = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM).coerceAtLeast(1)
+                val lowThreshold = maxOf(2, (max * 0.20f).toInt())
+                AlarmVolumeStatus(
+                    currentVolume = cur,
+                    maxVolume = max,
+                    isDangerouslyLow = cur <= lowThreshold
+                )
+            } else {
+                AlarmVolumeStatus(currentVolume = 7, maxVolume = 15, isDangerouslyLow = false)
+            }
+        } catch (_: Exception) {
+            AlarmVolumeStatus(currentVolume = 7, maxVolume = 15, isDangerouslyLow = false)
         }
     }
 
@@ -149,6 +212,40 @@ object NocturneAlarmManager {
         )
         if (status != AlarmScheduleStatus.FAILED) {
             persistSnoozeTriggerAsync(appCtx, snoozeTriggerMs)
+        } else {
+            persistSnoozeTriggerAsync(appCtx, 0L)
+        }
+        return status
+    }
+
+    /**
+     * Extends an active or pending snooze deadline by [extraMinutes] without resetting prior wait time.
+     */
+    @Synchronized
+    fun extendSnoozeByMinutes(
+        context: Context,
+        destinationName: String,
+        etaMinutes: Int,
+        extraMinutes: Int = 2,
+        currentTimeMs: Long = System.currentTimeMillis()
+    ): AlarmScheduleStatus {
+        val appCtx = normalizeContext(context)
+        cancelPendingAlarmIntentsLocked(appCtx)
+        stopSoundAndVibrationLocked(appCtx)
+        val safeExtra = extraMinutes.coerceIn(1, 30)
+        val baseTimeMs = maxOf(currentTimeMs, lastSnoozeTriggerAtMs)
+        val extendedTriggerMs = baseTimeMs + (safeExtra * 60_000L)
+        val remainingEta = (etaMinutes - safeExtra).coerceAtLeast(1)
+        val status = scheduleInternal(
+            context = appCtx,
+            requestCode = SNOOZE_REQUEST_CODE,
+            triggerAtMillis = extendedTriggerMs,
+            destinationName = destinationName,
+            etaMinutes = remainingEta,
+            isSnooze = true
+        )
+        if (status != AlarmScheduleStatus.FAILED) {
+            persistSnoozeTriggerAsync(appCtx, extendedTriggerMs)
         } else {
             persistSnoozeTriggerAsync(appCtx, 0L)
         }
@@ -378,14 +475,17 @@ object NocturneAlarmManager {
             stopActiveRingtoneOnly()
             cancelTrackedVibrationLocked(appCtx)
 
-            // Play Alarm ringtone
-            val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val ringtone = RingtoneManager.getRingtone(appCtx, alarmUri)
             val alarmAudioAttributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
+
+            requestAlarmAudioFocusLocked(appCtx, alarmAudioAttributes)
+
+            // Play Alarm ringtone
+            val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val ringtone = RingtoneManager.getRingtone(appCtx, alarmUri)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 ringtone?.audioAttributes = alarmAudioAttributes
             }
@@ -431,6 +531,7 @@ object NocturneAlarmManager {
         _isAlarmRinging.value = false
         try {
             stopActiveRingtoneOnly()
+            abandonAlarmAudioFocusLocked()
             cancelTrackedVibrationLocked(appCtx)
 
             val notificationManager =
@@ -439,6 +540,84 @@ object NocturneAlarmManager {
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping ringtone or vibration: ${e.message}")
         }
+    }
+
+    private val alarmAudioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // Keep critical wake-up alarm reliable; log transient focus interruption only
+                Log.d(TAG, "Audio focus interrupted ($focusChange) while wake-up alarm active")
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasActiveAudioFocusForTest = true
+            }
+        }
+    }
+
+    private fun requestAlarmAudioFocusLocked(appCtx: Context, attrs: AudioAttributes) {
+        try {
+            val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            abandonAlarmAudioFocusLocked()
+            activeAudioManager = audioManager
+            val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = Api26AudioFocusHelper.buildRequest(attrs, alarmAudioFocusListener)
+                activeAudioFocusRequest = req
+                Api26AudioFocusHelper.request(audioManager, req)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    alarmAudioFocusListener,
+                    AudioManager.STREAM_ALARM,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+            hasActiveAudioFocusForTest = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                Log.w(TAG, "Audio focus not granted for USAGE_ALARM (result=$result); continuing alarm playback")
+            }
+        } catch (e: Exception) {
+            hasActiveAudioFocusForTest = false
+            Log.w(TAG, "Audio focus acquisition failed: ${e.message}")
+        }
+    }
+
+    private fun abandonAlarmAudioFocusLocked() {
+        try {
+            val am = activeAudioManager
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    (activeAudioFocusRequest as? AudioFocusRequest)?.let { req ->
+                        Api26AudioFocusHelper.abandon(am, req)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(alarmAudioFocusListener)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            activeAudioFocusRequest = null
+            activeAudioManager = null
+            hasActiveAudioFocusForTest = false
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private object Api26AudioFocusHelper {
+        fun buildRequest(
+            attrs: AudioAttributes,
+            listener: AudioManager.OnAudioFocusChangeListener
+        ): AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attrs)
+            .setAcceptsDelayedFocusGain(false)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(listener)
+            .build()
+
+        fun request(am: AudioManager, req: AudioFocusRequest): Int = am.requestAudioFocus(req)
+
+        fun abandon(am: AudioManager, req: AudioFocusRequest): Int = am.abandonAudioFocusRequest(req)
     }
 
     /**
@@ -550,7 +729,10 @@ object NocturneAlarmManager {
         vibratorProviderForTest = null
         onVibratorCancelForTest = null
         exactAlarmCapabilityForTest = null
+        fullScreenIntentCapabilityForTest = null
+        alarmVolumeStatusForTest = null
         lastScheduledMethodForTest = null
+        hasActiveAudioFocusForTest = false
         cancelAlarm(context)
     }
 }
