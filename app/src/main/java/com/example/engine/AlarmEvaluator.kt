@@ -5,7 +5,7 @@ import com.example.data.model.EtaResult
 import kotlin.math.abs
 
 object AlarmEvaluator {
-    private const val RESCHEDULE_HYSTERESIS_MINUTES = 4
+    private const val RESCHEDULE_HYSTERESIS_MS = 3 * 60 * 1000L
 
     data class AlarmDecision(
         val shouldTriggerNow: Boolean,
@@ -15,20 +15,24 @@ object AlarmEvaluator {
     )
 
     /**
-     * Evaluates whether the arrival threshold has been reached or if an exact alarm should be scheduled/updated.
+     * Evaluates whether the arrival threshold has been reached or if an alarm should be scheduled/updated.
      *
      * @param etaResult Current ETA calculation with uncertainty interval
-     * @param wakeUpBufferMinutes Configured wake-up buffer (e.g. 30 minutes)
+     * @param wakeUpBufferMinutes Configured wake-up buffer (e.g. 15 or 30 minutes)
      * @param alreadyTriggered Whether the alarm has already fired for this journey
      * @param persistedTargetTriggerMs Previously persisted alarm trigger timestamp from database
      * @param currentTimeMs Current evaluation epoch millis
+     * @param consecutiveThresholdHits Consecutive GPS cycles at/below wake-up threshold (prevents single-fix premature alarms)
+     * @param requiredThresholdConfirmations Number of cycles required before triggering non-imminent alarms
      */
     fun evaluate(
         etaResult: EtaResult,
         wakeUpBufferMinutes: Int,
         alreadyTriggered: Boolean,
         persistedTargetTriggerMs: Long = 0L,
-        currentTimeMs: Long = System.currentTimeMillis()
+        currentTimeMs: Long = System.currentTimeMillis(),
+        consecutiveThresholdHits: Int = 1,
+        requiredThresholdConfirmations: Int = 1
     ): AlarmDecision {
         if (alreadyTriggered) {
             return AlarmDecision(
@@ -39,37 +43,56 @@ object AlarmEvaluator {
             )
         }
 
-        // Defensive threshold check incorporating uncertainty intervals:
-        // Trigger immediately if:
-        // 1. Point ETA is at or below the buffer (e.g. ETA <= 30 mins)
-        // 2. OR under high uncertainty / degraded GPS / stationary state, lower ETA bound is at or below buffer
-        //    and point ETA is within close proximity (<= buffer + 5m)
-        val isAtOrBelowThreshold = etaResult.pointMinutes <= wakeUpBufferMinutes ||
-                ((etaResult.confidence == ConfidenceLevel.UNRELIABLE || etaResult.confidence == ConfidenceLevel.LOW) &&
-                        etaResult.lowerMinutes <= wakeUpBufferMinutes &&
-                        (etaResult.pointMinutes - wakeUpBufferMinutes) <= 6)
+        // Defensive threshold check:
+        // Do NOT expand with ConfidenceLevel.LOW (which caused +6m premature highway alarms).
+        // Keep UNRELIABLE +4m defensive margin for severely stale GPS when already within lower bound.
+        val meetsPointThreshold = etaResult.pointMinutes <= wakeUpBufferMinutes
+        val meetsUnreliableLowerBound = etaResult.confidence == ConfidenceLevel.UNRELIABLE &&
+            etaResult.lowerMinutes <= wakeUpBufferMinutes &&
+            (etaResult.pointMinutes - wakeUpBufferMinutes) <= 4
+        val isAtOrBelowThreshold = meetsPointThreshold || meetsUnreliableLowerBound
+
+        val estimatedArrivalMs = if (etaResult.estimatedArrivalTimeMs > 0L) {
+            etaResult.estimatedArrivalTimeMs
+        } else {
+            currentTimeMs + (etaResult.pointMinutes * 60 * 1000L)
+        }
 
         if (isAtOrBelowThreshold) {
+            val isImminentArrival = etaResult.pointMinutes <= 2 || etaResult.distanceRemainingKm <= 1.2
+            if (isImminentArrival || consecutiveThresholdHits >= requiredThresholdConfirmations) {
+                return AlarmDecision(
+                    shouldTriggerNow = true,
+                    shouldReschedule = false,
+                    targetTriggerTimeMs = currentTimeMs,
+                    reasoning = "Estimated arrival has entered the ${wakeUpBufferMinutes}-minute wake-up perimeter (${etaResult.pointMinutes}m point ETA, ${etaResult.lowerMinutes}m lower bound)."
+                )
+            }
+            // Single fix dipped to threshold: arm a tight 45-second confirmation schedule instead of firing on one outlier.
+            val confirmTargetMs = currentTimeMs + 45_000L
+            val diffMs = if (persistedTargetTriggerMs > 0L) abs(confirmTargetMs - persistedTargetTriggerMs) else Long.MAX_VALUE
             return AlarmDecision(
-                shouldTriggerNow = true,
-                shouldReschedule = false,
-                targetTriggerTimeMs = currentTimeMs,
-                reasoning = "Estimated arrival has entered the ${wakeUpBufferMinutes}-minute wake-up perimeter (${etaResult.pointMinutes}m point ETA, ${etaResult.lowerMinutes}m lower bound)."
+                shouldTriggerNow = false,
+                shouldReschedule = persistedTargetTriggerMs <= 0L || diffMs >= 60_000L,
+                targetTriggerTimeMs = confirmTargetMs,
+                reasoning = "Awaiting second confirming GPS fix before firing ${wakeUpBufferMinutes}-minute wake-up alarm."
             )
         }
 
-        // Target trigger timestamp based on point ETA minus buffer
-        val minutesUntilTrigger = etaResult.pointMinutes - wakeUpBufferMinutes
-        val targetTriggerTimeMs = currentTimeMs + (minutesUntilTrigger * 60 * 1000L)
+        // Derive alarm target coherently from the single ETA snapshot arrival timestamp minus buffer
+        val minutesUntilTrigger = (etaResult.pointMinutes - wakeUpBufferMinutes).coerceAtLeast(1)
+        val targetTriggerTimeMs = maxOf(
+            currentTimeMs + 30_000L,
+            estimatedArrivalMs - (wakeUpBufferMinutes * 60 * 1000L)
+        )
 
-        // Hysteresis against persisted schedule: avoid re-registering AlarmManager unless shift >= 4 mins
-        val timeDiffMinutes = if (persistedTargetTriggerMs > 0) {
-            abs(targetTriggerTimeMs - persistedTargetTriggerMs) / (60 * 1000L)
+        val timeDiffMs = if (persistedTargetTriggerMs > 0L) {
+            abs(targetTriggerTimeMs - persistedTargetTriggerMs)
         } else {
-            999L
+            Long.MAX_VALUE
         }
 
-        val shouldReschedule = timeDiffMinutes >= RESCHEDULE_HYSTERESIS_MINUTES
+        val shouldReschedule = persistedTargetTriggerMs <= 0L || timeDiffMs >= RESCHEDULE_HYSTERESIS_MS
 
         return AlarmDecision(
             shouldTriggerNow = false,
@@ -78,7 +101,7 @@ object AlarmEvaluator {
             reasoning = if (shouldReschedule) {
                 "Alarm scheduled for ${minutesUntilTrigger} min ahead (arrival minus ${wakeUpBufferMinutes}m buffer)."
             } else {
-                "Target trigger within ${RESCHEDULE_HYSTERESIS_MINUTES}m hysteresis window; keeping durable schedule stable."
+                "Target trigger within 3m hysteresis window; keeping durable schedule stable."
             }
         )
     }

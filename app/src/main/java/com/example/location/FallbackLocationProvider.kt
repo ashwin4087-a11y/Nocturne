@@ -106,9 +106,26 @@ class FallbackLocationProvider(
             var receivedFirstFix = false
             var permissionOrGlobalDisabled = false
             var preferredCompleted = false
+            var consecutiveRejectedFixes = 0
+            val runtimeStallMs = (config.maxStaleFixAgeMs.coerceAtLeast(config.intervalMs * 3L)).coerceAtMost(90_000L)
 
             coroutineScope {
                 var startupTimerJob: Job? = null
+                var runtimeWatchdogJob: Job? = null
+                var preferredJobRef: Job? = null
+
+                fun armRuntimeWatchdog() {
+                    runtimeWatchdogJob?.cancel()
+                    runtimeWatchdogJob = launch {
+                        delay(runtimeStallMs)
+                        if (!permissionOrGlobalDisabled && !needFallback) {
+                            needFallback = true
+                            fallbackReason = "Fused location stalled mid-journey; switching to Android LocationManager GNSS fallback."
+                            preferredJobRef?.cancel(AbortPreferredCollection("Runtime GNSS stall"))
+                        }
+                    }
+                }
+
                 val preferredJob = launch {
                     collectUntilFirstFixOrError(
                         provider = preferred,
@@ -116,10 +133,12 @@ class FallbackLocationProvider(
                         onEvent = { event ->
                             when (event) {
                                 is LocationEvent.Fix -> {
-                                    val emitted = emitDeduplicated(event)
+                                    emitDeduplicated(event)
                                     receivedFirstFix = true
+                                    consecutiveRejectedFixes = 0
                                     startupTimerJob?.cancel()
-                                    if (emitted) false else false
+                                    armRuntimeWatchdog()
+                                    false
                                 }
                                 is LocationEvent.Unavailable -> {
                                     when (event.reason) {
@@ -127,6 +146,7 @@ class FallbackLocationProvider(
                                         LocationFailureReason.PERMISSION_REVOKED,
                                         LocationFailureReason.PROVIDERS_DISABLED -> {
                                             startupTimerJob?.cancel()
+                                            runtimeWatchdogJob?.cancel()
                                             emitDeduplicated(event)
                                             permissionOrGlobalDisabled = true
                                             true
@@ -134,6 +154,7 @@ class FallbackLocationProvider(
                                         LocationFailureReason.PROVIDER_UNAVAILABLE,
                                         LocationFailureReason.HARDWARE_ERROR -> {
                                             startupTimerJob?.cancel()
+                                            runtimeWatchdogJob?.cancel()
                                             needFallback = true
                                             fallbackReason = event.message
                                             true
@@ -141,7 +162,16 @@ class FallbackLocationProvider(
                                         LocationFailureReason.STALE_FIX,
                                         LocationFailureReason.INACCURATE_FIX -> {
                                             emitDeduplicated(event)
-                                            false
+                                            consecutiveRejectedFixes++
+                                            if (consecutiveRejectedFixes >= 3) {
+                                                startupTimerJob?.cancel()
+                                                runtimeWatchdogJob?.cancel()
+                                                needFallback = true
+                                                fallbackReason = "Play Services emitted repeated coarse/stale fixes; falling back to Android LocationManager GNSS."
+                                                true
+                                            } else {
+                                                false
+                                            }
                                         }
                                     }
                                 }
@@ -154,7 +184,9 @@ class FallbackLocationProvider(
                     )
                     preferredCompleted = true
                     startupTimerJob?.cancel()
+                    runtimeWatchdogJob?.cancel()
                 }
+                preferredJobRef = preferredJob
 
                 if (preferredStartupTimeoutMs > 0L) {
                     startupTimerJob = launch {
@@ -169,6 +201,7 @@ class FallbackLocationProvider(
 
                 preferredJob.join()
                 startupTimerJob?.cancel()
+                runtimeWatchdogJob?.cancel()
             }
 
             if (preferredCompleted && !permissionOrGlobalDisabled && !needFallback) {

@@ -219,41 +219,52 @@ fun MapLibreRenderer(
     val validVehicleLat = vehicleLat?.takeIf { GeoMath.isValidCoordinate(it, vehicleLon ?: Double.NaN) }
     val validVehicleLon = vehicleLon?.takeIf { validVehicleLat != null && GeoMath.isValidCoordinate(validVehicleLat, it) }
 
-    // Smooth marker position animation between accepted fixes (stationary stays anchored cleanly)
-    val animatedLat = remember { Animatable(validVehicleLat?.toFloat() ?: 0f, Float.VectorConverter) }
-    val animatedLon = remember { Animatable(validVehicleLon?.toFloat() ?: 0f, Float.VectorConverter) }
+    // Smooth full Double-precision marker interpolation (avoids Float coordinate quantization)
+    val animProgress = remember { Animatable(1f, Float.VectorConverter) }
+    var animFromLat by remember { mutableStateOf(validVehicleLat) }
+    var animFromLon by remember { mutableStateOf(validVehicleLon) }
+    var animToLat by remember { mutableStateOf(validVehicleLat) }
+    var animToLon by remember { mutableStateOf(validVehicleLon) }
     var hasInitializedAnimCoords by remember { mutableStateOf(false) }
 
     LaunchedEffect(validVehicleLat, validVehicleLon, isVehicleStationary) {
         if (validVehicleLat != null && validVehicleLon != null) {
-            if (!hasInitializedAnimCoords || isVehicleStationary) {
-                animatedLat.snapTo(validVehicleLat.toFloat())
-                animatedLon.snapTo(validVehicleLon.toFloat())
+            if (!hasInitializedAnimCoords || isVehicleStationary || animToLat == null || animToLon == null) {
+                animFromLat = validVehicleLat
+                animFromLon = validVehicleLon
+                animToLat = validVehicleLat
+                animToLon = validVehicleLon
+                animProgress.snapTo(1f)
                 hasInitializedAnimCoords = true
             } else {
-                val prevLat = animatedLat.value.toDouble()
-                val prevLon = animatedLon.value.toDouble()
-                val jumpKm = GeoMath.calculateDistanceKm(prevLat, prevLon, validVehicleLat, validVehicleLon)
-                if (jumpKm > 50.0) {
-                    animatedLat.snapTo(validVehicleLat.toFloat())
-                    animatedLon.snapTo(validVehicleLon.toFloat())
+                val p = animProgress.value.toDouble().coerceIn(0.0, 1.0)
+                val currentLat = (animFromLat ?: animToLat!!) + ((animToLat!! - (animFromLat ?: animToLat!!)) * p)
+                val currentLon = (animFromLon ?: animToLon!!) + ((animToLon!! - (animFromLon ?: animToLon!!)) * p)
+                val jumpKm = GeoMath.calculateDistanceKm(currentLat, currentLon, validVehicleLat, validVehicleLon)
+                if (jumpKm > 50.0 || jumpKm < 0.002) {
+                    animFromLat = validVehicleLat
+                    animFromLon = validVehicleLon
+                    animToLat = validVehicleLat
+                    animToLon = validVehicleLon
+                    animProgress.snapTo(1f)
                 } else {
-                    launch {
-                        animatedLat.animateTo(
-                            targetValue = validVehicleLat.toFloat(),
-                            animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing)
-                        )
-                    }
-                    launch {
-                        animatedLon.animateTo(
-                            targetValue = validVehicleLon.toFloat(),
-                            animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing)
-                        )
-                    }
+                    animFromLat = currentLat
+                    animFromLon = currentLon
+                    animToLat = validVehicleLat
+                    animToLon = validVehicleLon
+                    animProgress.snapTo(0f)
+                    animProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing)
+                    )
                 }
             }
         } else {
             hasInitializedAnimCoords = false
+            animFromLat = null
+            animFromLon = null
+            animToLat = null
+            animToLon = null
         }
     }
 
@@ -404,8 +415,17 @@ fun MapLibreRenderer(
         )
     }
 
-    val displayLat = if (hasInitializedAnimCoords) animatedLat.value.toDouble() else validVehicleLat
-    val displayLon = if (hasInitializedAnimCoords) animatedLon.value.toDouble() else validVehicleLon
+    val progressFraction = animProgress.value.toDouble().coerceIn(0.0, 1.0)
+    val displayLat = if (hasInitializedAnimCoords && animFromLat != null && animToLat != null) {
+        animFromLat!! + ((animToLat!! - animFromLat!!) * progressFraction)
+    } else {
+        validVehicleLat
+    }
+    val displayLon = if (hasInitializedAnimCoords && animFromLon != null && animToLon != null) {
+        animFromLon!! + ((animToLon!! - animFromLon!!) * progressFraction)
+    } else {
+        validVehicleLon
+    }
     val displayBearing = LiveMapGeometry.normalizeDegrees(animatedBearing.value)
 
     LaunchedEffect(

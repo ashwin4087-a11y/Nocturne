@@ -59,11 +59,12 @@ object LiveMapGeometry {
         hardwareBearing: Pair<Long, Float>?,
         recentObservations: List<ObservationEntity>
     ): ResolvedVehicleHeading {
-        if (!hasFreshGps || isStationary || speedKmh < MIN_MOVING_SPEED_KMH) {
+        if (!hasFreshGps || isStationary) {
             return ResolvedVehicleHeading(null, isReliable = false, source = HeadingSource.NONE)
         }
 
-        if (hardwareBearing != null &&
+        if (speedKmh >= MIN_MOVING_SPEED_KMH &&
+            hardwareBearing != null &&
             accuracyMeters in 0.1f..MAX_RELIABLE_HEADING_ACCURACY_M &&
             kotlin.math.abs(lastFixTimestampMs - hardwareBearing.first) <= 20_000L &&
             !hardwareBearing.second.isNaN() &&
@@ -76,7 +77,8 @@ object LiveMapGeometry {
             )
         }
 
-        // Fall back to true displacement bearing from persisted valid observations
+        // Fall back to true displacement bearing from persisted valid observations.
+        // When hardware Doppler speed is missing (0.0 fallback) while !isStationary, confirmed displacement >= 5 km/h still supplies honest heading.
         val ordered = recentObservations
             .filter { GeoMath.isValidCoordinate(it.lat, it.lon) && it.accuracyMeters in 0.1f..MAX_RELIABLE_HEADING_ACCURACY_M }
             .sortedBy { it.timestamp }
@@ -87,7 +89,8 @@ object LiveMapGeometry {
             val dt = latest.timestamp - prev.timestamp
             if (dt in 1_000L..MAX_OBSERVATION_GAP_FOR_HEADING_MS) {
                 val distKm = GeoMath.calculateDistanceKm(prev.lat, prev.lon, latest.lat, latest.lon)
-                if (distKm >= MIN_DISPLACEMENT_FOR_HEADING_KM) {
+                val impliedSpeedKmh = distKm / (dt / 3_600_000.0)
+                if (distKm >= MIN_DISPLACEMENT_FOR_HEADING_KM && (speedKmh >= MIN_MOVING_SPEED_KMH || impliedSpeedKmh >= 5.0)) {
                     val bearing = GeoMath.calculateBearing(prev.lat, prev.lon, latest.lat, latest.lon).toFloat()
                     return ResolvedVehicleHeading(
                         bearingDegrees = normalizeDegrees(bearing),

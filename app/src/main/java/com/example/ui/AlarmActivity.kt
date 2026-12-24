@@ -223,6 +223,16 @@ class AlarmActivity : ComponentActivity() {
                 withContext(Dispatchers.IO) {
                     val active = app.journeyRepository.getActiveJourneyDirect()
                     if (active != null) {
+                        val arrivalMs = System.currentTimeMillis()
+                        val routeDistKm = runCatching {
+                            app.journeyRepository.getVerifiedRouteForJourney(active.id)?.distanceKm ?: 0.0
+                        }.getOrDefault(0.0)
+                        com.example.engine.HistoricalCalibrationStore(applicationContext)
+                            .recordVerifiedCompletion(
+                                journey = active,
+                                actualArrivalTimestampMs = arrivalMs,
+                                observedTripDistanceKm = routeDistKm
+                            )
                         app.journeyRepository.endJourney(active.id, completed = true)
                     } else {
                         app.journeyRepository.endAllActiveJourneys(completed = true)

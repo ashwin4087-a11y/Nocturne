@@ -22,13 +22,20 @@ import com.example.data.model.ObservationEntity
 import com.example.data.model.RouteDeviationState
 import com.example.data.model.RouteOption
 import com.example.data.model.SimulationScenario
+import com.example.data.model.SpeedMeasurementSource
 import com.example.data.model.TransitMode
+import com.example.data.model.VehicleMovementState
 import com.example.data.repository.ActiveRouteHolder
 import com.example.engine.AlarmEvaluator
 import com.example.engine.AnomalyDetector
 import com.example.engine.EtaEngine
 import com.example.engine.GeoMath
+import com.example.engine.HistoricalCalibrationStore
+import com.example.engine.JourneyRuntimeTelemetryHolder
+import com.example.engine.MovementDetector
 import com.example.engine.RouteIntelligence
+import com.example.engine.RuntimeTelemetrySnapshot
+import com.example.engine.SpatialAnchorFix
 import com.example.location.AdaptivePollingPolicy
 import com.example.location.AndroidLocationProvider
 import com.example.location.FallbackLocationProvider
@@ -98,7 +105,13 @@ class NocturneTrackingService : Service() {
     private var lastAcceptedFixElapsedRealtime: Long = 0L
     private var lastProfileSwitchElapsedRealtime: Long = 0L
     private var isMarkedStale: Boolean = false
-    private var lastRawLocationForSpeed: RawLocationFix? = null
+    private var lastSpeedAnchor: SpatialAnchorFix? = null
+    private var lastMeasuredSpeedSource: SpeedMeasurementSource? = null
+    private var lastMovementState: VehicleMovementState? = null
+    private var consecutiveAlarmThresholdHits: Int = 0
+    private var lastThresholdJourneyId: Long = -1L
+    private var lastRecordedCompletionJourneyId: Long = -1L
+    private val historicalCalibrationStore by lazy { HistoricalCalibrationStore(applicationContext) }
     private var lastNotificationSignature: TrackingNotificationSignature? = null
     private var notificationDispatchCount: Int = 0
     private val fixGeneration = AtomicLong(0L)
@@ -215,7 +228,11 @@ class NocturneTrackingService : Service() {
         lastAcceptedFixElapsedRealtime = clock.elapsedRealtime()
         lastProfileSwitchElapsedRealtime = lastAcceptedFixElapsedRealtime
         isMarkedStale = false
-        lastRawLocationForSpeed = null
+        lastSpeedAnchor = null
+        lastMeasuredSpeedSource = null
+        lastMovementState = null
+        consecutiveAlarmThresholdHits = 0
+        lastThresholdJourneyId = journeyId
         hasReceivedRealFix = false
         activeProviderSource = null
         lastNotificationSignature = null
@@ -312,6 +329,11 @@ class NocturneTrackingService : Service() {
         _latestHardwareBearingFlow.value = null
         currentJourneyId = -1L
         lastProfileSwitchElapsedRealtime = 0L
+        lastSpeedAnchor = null
+        lastMeasuredSpeedSource = null
+        lastMovementState = null
+        consecutiveAlarmThresholdHits = 0
+        JourneyRuntimeTelemetryHolder.clearForJourney()
         lastNotificationSignature = null
         stopLocationUpdates()
         simulationJob?.cancel()
@@ -523,22 +545,21 @@ class NocturneTrackingService : Service() {
                                 val normalized = ((rawBearing % 360f) + 360f) % 360f
                                 _latestHardwareBearingFlow.value = u.timestampMs to normalized
                             }
-                            val measuredSpeedKmh = if (u.speedMetersPerSecond != null) {
-                                u.speedMetersPerSecond * 3.6
-                            } else {
-                                deriveSpeedFromDisplacement(u.latitude, u.longitude, accuracy, u.timestampMs)
-                            }
-                            lastRawLocationForSpeed = RawLocationFix(
+                            val speedResult = MovementDetector.measureSpeed(
                                 lat = u.latitude,
                                 lon = u.longitude,
-                                speedKmh = measuredSpeedKmh,
                                 accuracyMeters = accuracy,
-                                timestamp = u.timestampMs
+                                timestampMs = u.timestampMs,
+                                receivedElapsedRealtimeMs = clock.elapsedRealtime(),
+                                hardwareSpeedMps = u.speedMetersPerSecond,
+                                previousAnchor = lastSpeedAnchor
                             )
+                            lastSpeedAnchor = speedResult.updatedAnchor
+                            lastMeasuredSpeedSource = speedResult.source
                             enqueueLocationFix(
                                 lat = u.latitude,
                                 lon = u.longitude,
-                                speedKmh = measuredSpeedKmh,
+                                speedKmh = speedResult.speedKmhForStorage,
                                 accuracyMeters = accuracy,
                                 timestamp = u.timestampMs
                             )
@@ -612,26 +633,6 @@ class NocturneTrackingService : Service() {
             statusText = "LOCATION UNAVAILABLE · PAUSED",
             isGpsStale = true
         )
-    }
-
-    private fun deriveSpeedFromDisplacement(
-        lat: Double,
-        lon: Double,
-        accuracyMeters: Float,
-        timestampMs: Long
-    ): Double {
-        val prev = lastRawLocationForSpeed ?: return 0.0
-        val dtMs = timestampMs - prev.timestamp
-        if (dtMs !in 2_000L..120_000L) return 0.0
-        if (accuracyMeters > 50f || prev.accuracyMeters > 50f) return 0.0
-        val distKm = GeoMath.calculateDistanceKm(prev.lat, prev.lon, lat, lon)
-        val distMeters = distKm * 1000.0
-        // Suppress stationary GPS jitter smaller than horizontal uncertainty circle
-        val noiseFloorMeters = maxOf(12.0, maxOf(accuracyMeters, prev.accuracyMeters) * 0.75)
-        if (distMeters <= noiseFloorMeters) return 0.0
-        val dtHours = dtMs / 3_600_000.0
-        val speed = distKm / dtHours
-        return if (GeoMath.isValidSpeed(speed)) speed else 0.0
     }
 
     private fun stopLocationUpdates() {
@@ -830,7 +831,14 @@ class NocturneTrackingService : Service() {
 
         val recentObservations = db.observationDao().getRecentObservations(journey.id)
 
-        // 3. Stop-Aware and Verified-Route-Aware ETA Calculation
+        if (lastThresholdJourneyId != journey.id) {
+            lastThresholdJourneyId = journey.id
+            consecutiveAlarmThresholdHits = 0
+            lastMovementState = null
+        }
+
+        // 3. Stop-Aware, Movement-Aware, and Verified-Route-Aware ETA Calculation
+        val historicalSpeedMultiplier = historicalCalibrationStore.getSpeedMultiplierForMode(journey.transportMode)
         val etaResult = EtaEngine.calculateEta(
             remainingRouteKm = remainingRouteKm,
             straightLineKm = straightLineKm,
@@ -841,8 +849,13 @@ class NocturneTrackingService : Service() {
             hasVerifiedRouteGeometry = geometryAssessment.isUsable,
             geometryLimitationReason = distanceAssessment.limitationNotice,
             crossTrackOffCorridorKm = distanceAssessment.crossTrackKm,
-            latestAccuracyMeters = fix.accuracyMeters
+            latestAccuracyMeters = fix.accuracyMeters,
+            latestSpeedSource = lastMeasuredSpeedSource,
+            transportMode = journey.transportMode,
+            historicalSpeedMultiplier = historicalSpeedMultiplier,
+            previousMovementState = lastMovementState
         )
+        lastMovementState = etaResult.movementState
 
         // Adapt location polling cadence to distance, motion, and GPS state with hysteresis
         if (_isTrackingActive.value &&
@@ -851,7 +864,7 @@ class NocturneTrackingService : Service() {
         ) {
             val desiredProfile = AdaptivePollingPolicy.selectProfile(
                 remainingDistanceKm = remainingRouteKm,
-                speedKmh = fix.speedKmh,
+                speedKmh = if (etaResult.movementState == VehicleMovementState.SPEED_UNKNOWN) etaResult.effectiveSpeedKmh else fix.speedKmh,
                 isStationary = etaResult.isStationary,
                 gpsStale = false,
                 hasFixYet = true
@@ -901,13 +914,25 @@ class NocturneTrackingService : Service() {
             hasVerifiedRouteGeometry = geometryAssessment.isUsable
         )
 
-        // 5. Durable Alarm Evaluation
+        // 5. Durable Alarm Evaluation with consecutive confirmation gating
+        val inThresholdBand = etaResult.pointMinutes <= journey.wakeUpBufferMinutes ||
+            (etaResult.confidence == ConfidenceLevel.UNRELIABLE &&
+                etaResult.lowerMinutes <= journey.wakeUpBufferMinutes &&
+                (etaResult.pointMinutes - journey.wakeUpBufferMinutes) <= 4)
+        if (inThresholdBand && !journey.alarmTriggered) {
+            consecutiveAlarmThresholdHits++
+        } else if (!inThresholdBand) {
+            consecutiveAlarmThresholdHits = 0
+        }
+
         val alarmDecision = AlarmEvaluator.evaluate(
             etaResult = etaResult,
             wakeUpBufferMinutes = journey.wakeUpBufferMinutes,
             alreadyTriggered = journey.alarmTriggered,
             persistedTargetTriggerMs = journey.targetScheduledAlarmMs,
-            currentTimeMs = fix.timestamp
+            currentTimeMs = fix.timestamp,
+            consecutiveThresholdHits = consecutiveAlarmThresholdHits,
+            requiredThresholdConfirmations = if (lastMeasuredSpeedSource == null) 1 else 2
         )
 
         var newAlarmTriggered = journey.alarmTriggered
@@ -957,10 +982,11 @@ class NocturneTrackingService : Service() {
         }
 
         // 6. Persist Updated Journey State Durably in Room (clearing gpsStale on recovery)
+        val persistedSpeedKmh = if (etaResult.movementState == VehicleMovementState.STATIONARY) 0.0 else fix.speedKmh
         val updatedJourney = journey.copy(
             lastKnownLat = fix.lat,
             lastKnownLon = fix.lon,
-            lastKnownSpeedKmh = fix.speedKmh,
+            lastKnownSpeedKmh = persistedSpeedKmh,
             lastKnownAccuracyMeters = fix.accuracyMeters,
             lastFixTimestamp = fix.timestamp,
             remainingDistanceKm = remainingRouteKm,
@@ -983,6 +1009,33 @@ class NocturneTrackingService : Service() {
             crossTrackDistanceKm = crossTrackKm
         )
         db.journeyDao().updateJourney(updatedJourney)
+
+        // Publish live runtime snapshot so UI arrival time and 3-state movement label stay coherent
+        JourneyRuntimeTelemetryHolder.publish(
+            RuntimeTelemetrySnapshot(
+                journeyId = journey.id,
+                estimatedArrivalTimeMs = etaResult.estimatedArrivalTimeMs,
+                etaEvaluatedAtMs = fix.timestamp,
+                movementState = etaResult.movementState,
+                effectiveSpeedKmh = etaResult.effectiveSpeedKmh,
+                targetAlarmTriggerMs = updatedScheduledTimeMs
+            )
+        )
+
+        // Record objective wake-up timing metric on verified physical arrival inside destination perimeter
+        if (updatedJourney.alarmTriggered &&
+            (updatedJourney.alarmTriggeredTimestamp ?: 0L) > 0L &&
+            (remainingRouteKm <= 0.25 || straightLineKm <= 0.20) &&
+            fix.accuracyMeters <= EtaEngine.MAX_ARRIVAL_ACCURACY_METERS &&
+            lastRecordedCompletionJourneyId != updatedJourney.id
+        ) {
+            lastRecordedCompletionJourneyId = updatedJourney.id
+            historicalCalibrationStore.recordVerifiedCompletion(
+                journey = updatedJourney,
+                actualArrivalTimestampMs = fix.timestamp,
+                observedTripDistanceKm = persistedRoute?.distanceKm ?: 0.0
+            )
+        }
 
         // 7. Update Ongoing Foreground Notification (deduplicated to avoid binder/UI churn)
         publishTrackingNotificationIfChanged(

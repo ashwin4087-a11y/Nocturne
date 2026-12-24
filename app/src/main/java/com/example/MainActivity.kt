@@ -253,6 +253,7 @@ fun NocturneApp(
     val isExactAlarmPermitted by viewModel.isExactAlarmPermitted.collectAsState()
     val trackingRecoveryNotice by viewModel.trackingRecoveryNotice.collectAsState()
     val isTrackingRunning by viewModel.isTrackingServiceRunning.collectAsState()
+    val runtimeTelemetry by viewModel.activeRuntimeTelemetry.collectAsState()
     val ticketImportState by viewModel.ticketImportState.collectAsState()
     val currentLocationAddress by viewModel.currentLocationAddress.collectAsState()
     val savedTicketRecord by viewModel.savedTicketRecord.collectAsState()
@@ -379,6 +380,7 @@ fun NocturneApp(
                     persistedPolylinePoints = activeJourneyPolyline,
                     persistedRouteMeta = activeJourneyRouteMeta,
                     vehicleHeading = activeVehicleHeading,
+                    runtimeTelemetry = runtimeTelemetry,
                     currentLocationAddress = currentLocationAddress,
                     savedTicket = savedTicketRecord,
                     recoveryNotice = trackingRecoveryNotice,

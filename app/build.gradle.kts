@@ -123,7 +123,15 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        // Recycle JVM worker every 5 test classes to prevent cross-SDK Robolectric Choreographer/Compose idling drift
+        it.forkEvery = 5
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true

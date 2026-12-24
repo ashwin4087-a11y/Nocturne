@@ -51,9 +51,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -79,9 +81,11 @@ import com.example.data.model.JourneyEntity
 import com.example.data.model.LocationAddressStatus
 import com.example.data.model.PersistedRouteEntity
 import com.example.data.model.SimulationScenario
+import com.example.data.model.VehicleMovementState
 import com.example.data.repository.ActiveRouteHolder
 import com.example.data.ticket.SavedTicketRecord
 import com.example.engine.GeoMath
+import com.example.engine.RuntimeTelemetrySnapshot
 import com.example.map.HeadingSource
 import com.example.map.ResolvedVehicleHeading
 import com.example.service.AlarmScheduleStatus
@@ -101,7 +105,9 @@ import com.example.ui.components.SmartTicketImportSheet
 import com.example.ui.components.StatusLine
 import com.example.ui.theme.NocturneNumericTypography
 import com.example.ui.theme.NocturneTheme
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -118,6 +124,7 @@ fun ActiveJourneyScreen(
     persistedPolylinePoints: List<Pair<Double, Double>> = emptyList(),
     persistedRouteMeta: PersistedRouteEntity? = null,
     vehicleHeading: ResolvedVehicleHeading = ResolvedVehicleHeading(null, false, HeadingSource.NONE),
+    runtimeTelemetry: RuntimeTelemetrySnapshot? = null,
     currentLocationAddress: HumanReadableLocation? = null,
     savedTicket: SavedTicketRecord? = null,
     recoveryNotice: String? = null,
@@ -159,12 +166,30 @@ fun ActiveJourneyScreen(
         journey.lastKnownLon != null &&
         journey.lastFixTimestamp > 0L
 
+    var uiNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(journey.id, journey.lastFixTimestamp) {
+        uiNowMs = System.currentTimeMillis()
+        while (true) {
+            delay(15_000L)
+            uiNowMs = System.currentTimeMillis()
+        }
+    }
+
     val lastFixAgeShort = if (hasKnownFix) {
-        val diffSec = ((System.currentTimeMillis() - journey.lastFixTimestamp) / 1000L).coerceAtLeast(0L)
+        val diffSec = ((uiNowMs - journey.lastFixTimestamp) / 1000L).coerceAtLeast(0L)
         if (diffSec < 60L) "${diffSec}s" else "${diffSec / 60L}m"
     } else {
         "No fix"
     }
+
+    val currentMovementState = runtimeTelemetry?.takeIf { it.journeyId == journey.id }?.movementState
+        ?: when {
+            journey.isVehicleStationary -> VehicleMovementState.STATIONARY
+            journey.gpsStale || !hasKnownFix || (journey.lastKnownSpeedKmh < 0.5 && journey.lastKnownAccuracyMeters > 45f) ->
+                VehicleMovementState.SPEED_UNKNOWN
+            journey.lastKnownSpeedKmh >= 3.5 -> VehicleMovementState.MOVING
+            else -> VehicleMovementState.SPEED_UNKNOWN
+        }
 
     val alarmScheduleStatus by NocturneAlarmManager.alarmScheduleStatus.collectAsState()
     val hasExactAlarmCapability = isExactAlarmPermitted && NocturneAlarmManager.canScheduleExactAlarms(context)
@@ -178,9 +203,18 @@ fun ActiveJourneyScreen(
     }
 
     val predictedArrivalClockStr = if (hasKnownFix && journey.etaMinutesPoint > 0) {
-        val arrivalMs = System.currentTimeMillis() + (journey.etaMinutesPoint * 60_000L)
+        val snapshotArrivalMs = runtimeTelemetry?.takeIf {
+            it.journeyId == journey.id && it.estimatedArrivalTimeMs > 0L
+        }?.estimatedArrivalTimeMs
+        val arrivalMs = snapshotArrivalMs
+            ?: (maxOf(journey.lastFixTimestamp, uiNowMs - 60_000L) + (journey.etaMinutesPoint * 60_000L))
         val formatted = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(arrivalMs))
-        if (isApprox) "Arrival ~$formatted" else "Arrival $formatted"
+        val nowCal = Calendar.getInstance().apply { timeInMillis = uiNowMs }
+        val arrCal = Calendar.getInstance().apply { timeInMillis = arrivalMs }
+        val crossesMidnight = arrCal.get(Calendar.DAY_OF_YEAR) != nowCal.get(Calendar.DAY_OF_YEAR) ||
+            arrCal.get(Calendar.YEAR) != nowCal.get(Calendar.YEAR)
+        val suffix = if (crossesMidnight) " (+1d)" else ""
+        if (isApprox) "Arrival ~$formatted$suffix" else "Arrival $formatted$suffix"
     } else {
         "No fix yet"
     }
@@ -565,7 +599,20 @@ fun ActiveJourneyScreen(
                     ) {
                         InstrumentMetricCell(
                             label = "Speed",
-                            value = if (journey.isVehicleStationary) "Stationary" else "${journey.lastKnownSpeedKmh.toInt()} km/h",
+                            value = when {
+                                !hasKnownFix -> "Awaiting GPS"
+                                currentMovementState == VehicleMovementState.STATIONARY -> "Stationary"
+                                currentMovementState == VehicleMovementState.SPEED_UNKNOWN -> "Speed unknown"
+                                else -> {
+                                    val movingSpeed = if (journey.lastKnownSpeedKmh >= 3.5) {
+                                        journey.lastKnownSpeedKmh
+                                    } else {
+                                        runtimeTelemetry?.takeIf { it.journeyId == journey.id }?.effectiveSpeedKmh
+                                            ?: journey.lastKnownSpeedKmh
+                                    }
+                                    "${movingSpeed.toInt()} km/h"
+                                }
+                            },
                             modifier = Modifier.weight(1f)
                         )
                         InstrumentMetricCell(

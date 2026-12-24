@@ -194,6 +194,18 @@ data class PersistedRouteEntity(
     val retrievedAtMs: Long
 )
 
+enum class VehicleMovementState {
+    MOVING,
+    STATIONARY,
+    SPEED_UNKNOWN
+}
+
+enum class SpeedMeasurementSource {
+    HARDWARE_DOPPLER,
+    DISPLACEMENT_ELAPSED_TIME,
+    UNKNOWN
+}
+
 data class EtaResult(
     val pointMinutes: Int,
     val lowerMinutes: Int,
@@ -205,7 +217,9 @@ data class EtaResult(
     val isStationary: Boolean,
     val stationaryDurationMs: Long,
     val isRouteAware: Boolean,
-    val explanation: String
+    val explanation: String,
+    val movementState: VehicleMovementState = if (isStationary) VehicleMovementState.STATIONARY else VehicleMovementState.SPEED_UNKNOWN,
+    val estimatedArrivalTimeMs: Long = 0L
 )
 
 data class AnomalyDetectionResult(

@@ -3,12 +3,20 @@ package com.example.engine
 import com.example.data.model.ConfidenceLevel
 import com.example.data.model.EtaResult
 import com.example.data.model.ObservationEntity
+import com.example.data.model.SpeedMeasurementSource
+import com.example.data.model.VehicleMovementState
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 object EtaEngine {
     private const val DEFAULT_TRANSIT_SPEED_KMH = 55.0
+    private const val DEFAULT_BUS_HIGHWAY_CRUISE_KMH = 56.0
+    private const val DEFAULT_TRAIN_CRUISE_KMH = 62.0
+    private const val DEFAULT_CAR_HIGHWAY_CRUISE_KMH = 54.0
+    private const val TERMINAL_APPROACH_SPEED_KMH = 36.0
+    private const val TERMINAL_APPROACH_CAP_KM = 8.0
     private const val MIN_MOVING_SPEED_KMH = 22.0
     private const val MAX_PLAUSIBLE_SPEED_KMH = 140.0
     private const val STOPPED_SPEED_THRESHOLD_KMH = 3.5
@@ -16,14 +24,7 @@ object EtaEngine {
     const val MAX_ARRIVAL_ACCURACY_METERS = 100f
 
     /**
-     * Calculates uncertainty-aware and stop-aware ETA.
-     *
-     * @param remainingRouteKm Route-aware travel distance (accounting for circuity / road bends)
-     * @param straightLineKm Direct great-circle distance
-     * @param recentObservations Recent GPS fixes
-     * @param lastFixTimestamp Timestamp of last accepted GPS fix
-     * @param isRouteAware Whether route circuity or waypoints were used
-     * @param currentTimeMs Current evaluation epoch millis
+     * Calculates uncertainty-aware, movement-aware, and horizon-blended ETA.
      */
     fun calculateEta(
         remainingRouteKm: Double,
@@ -35,7 +36,11 @@ object EtaEngine {
         hasVerifiedRouteGeometry: Boolean = isRouteAware,
         geometryLimitationReason: String? = null,
         crossTrackOffCorridorKm: Double = 0.0,
-        latestAccuracyMeters: Float? = recentObservations.firstOrNull()?.accuracyMeters
+        latestAccuracyMeters: Float? = recentObservations.firstOrNull()?.accuracyMeters,
+        latestSpeedSource: SpeedMeasurementSource? = null,
+        transportMode: String = "BUS",
+        historicalSpeedMultiplier: Double = 1.0,
+        previousMovementState: VehicleMovementState? = null
     ): EtaResult {
         val geometryUsable = isRouteAware && hasVerifiedRouteGeometry
         val isOffCorridor = geometryUsable && crossTrackOffCorridorKm > RouteIntelligence.OFF_CORRIDOR_ETA_FALLBACK_KM
@@ -45,14 +50,15 @@ object EtaEngine {
         val isGpsStale = lastFixTimestamp > 0 && fixAgeMs > STALE_GPS_THRESHOLD_MS
 
         if (!hasUsableGpsFix) {
+            val nominalSpeed = nominalCruiseSpeedFor(transportMode) * historicalSpeedMultiplier.coerceIn(0.85, 1.15)
             val baselinePoint = max(
                 10,
-                ((remainingRouteKm.coerceAtLeast(15.0) / DEFAULT_TRANSIT_SPEED_KMH) * 60.0).toInt()
+                ((remainingRouteKm.coerceAtLeast(15.0) / nominalSpeed) * 60.0).roundToInt()
             )
             return EtaResult(
                 pointMinutes = baselinePoint,
-                lowerMinutes = max(5, (baselinePoint * 0.55).toInt()),
-                upperMinutes = max(baselinePoint + 15, (baselinePoint * 1.65).toInt()),
+                lowerMinutes = max(5, (baselinePoint * 0.55).roundToInt()),
+                upperMinutes = max(baselinePoint + 15, (baselinePoint * 1.65).roundToInt()),
                 confidence = ConfidenceLevel.UNRELIABLE,
                 distanceRemainingKm = remainingRouteKm,
                 straightLineKm = straightLineKm,
@@ -60,7 +66,9 @@ object EtaEngine {
                 isStationary = false,
                 stationaryDurationMs = 0L,
                 isRouteAware = geometryUsable,
-                explanation = "Awaiting valid GPS fix; arrival estimate cannot be confirmed until signal is acquired."
+                explanation = "Awaiting valid GPS fix; arrival estimate cannot be confirmed until signal is acquired.",
+                movementState = VehicleMovementState.SPEED_UNKNOWN,
+                estimatedArrivalTimeMs = currentTimeMs + baselinePoint * 60_000L
             )
         }
 
@@ -79,28 +87,29 @@ object EtaEngine {
                 isStationary = true,
                 stationaryDurationMs = 0L,
                 isRouteAware = geometryUsable,
-                explanation = "Destination reached or within arrival perimeter."
+                explanation = "Destination reached or within arrival perimeter.",
+                movementState = VehicleMovementState.STATIONARY,
+                estimatedArrivalTimeMs = currentTimeMs
             )
         }
 
-        // --- 1. STOP DETECTION & STATIONARY DURATION ---
-        val recentFive = validObs.take(5)
-        val isStationary = recentFive.size >= 2 && recentFive.take(2).all { it.speedKmh < STOPPED_SPEED_THRESHOLD_KMH }
-
-        var stationaryDurationMs = 0L
-        if (isStationary) {
-            // Find how long vehicle has had speed < threshold continuously
-            val stoppedRun = validObs.takeWhile { it.speedKmh < STOPPED_SPEED_THRESHOLD_KMH }
-            if (stoppedRun.isNotEmpty()) {
-                val oldestStopped = stoppedRun.last().timestamp
-                stationaryDurationMs = max(0L, currentTimeMs - oldestStopped)
-            }
-        }
+        // --- 1. THREE-STATE MOVEMENT CLASSIFICATION (MOVING / STATIONARY / SPEED_UNKNOWN) ---
+        val movementClassification = MovementDetector.classify(
+            recentObservations = recentObservations,
+            currentTimeMs = currentTimeMs,
+            isGpsStale = isGpsStale,
+            latestSpeedSource = latestSpeedSource,
+            previousState = previousMovementState
+        )
+        val movementState = movementClassification.state
+        val isStationary = movementClassification.isStationary
+        val stationaryDurationMs = movementClassification.stationaryDurationMs
         val stoppedMinutes = (stationaryDurationMs / 60000).toInt()
 
-        // --- 2. MOVING CRUISING SPEED MODELING ---
-        // Partition out moving observations to compute pure transit velocity
+        // --- 2. MOVING CRUISING SPEED & HORIZON-BLENDED CORRIDOR MODEL ---
         val movingObs = validObs.filter { it.speedKmh >= STOPPED_SPEED_THRESHOLD_KMH }
+        val calibratedPriorCruise = (nominalCruiseSpeedFor(transportMode) * historicalSpeedMultiplier.coerceIn(0.85, 1.15))
+            .coerceIn(MIN_MOVING_SPEED_KMH, MAX_PLAUSIBLE_SPEED_KMH)
 
         val movingCruisingSpeed: Double
         val speedVariance: Double
@@ -110,45 +119,58 @@ object EtaEngine {
             var weightSum = 0.0
             var alpha = 1.0
 
-            for (obs in movingObs.take(10)) {
+            for (obs in movingObs.take(20)) {
                 val clamped = obs.speedKmh.coerceIn(MIN_MOVING_SPEED_KMH, MAX_PLAUSIBLE_SPEED_KMH)
                 weightedSpeedSum += clamped * alpha
                 weightSum += alpha
-                alpha *= 0.8
+                alpha *= 0.85
             }
             movingCruisingSpeed = weightedSpeedSum / weightSum
 
-            val mean = movingObs.take(10).map { it.speedKmh }.average()
-            val variance = movingObs.take(10).map { (it.speedKmh - mean) * (it.speedKmh - mean) }.average()
+            val mean = movingObs.take(20).map { it.speedKmh }.average()
+            val variance = movingObs.take(20).map { (it.speedKmh - mean) * (it.speedKmh - mean) }.average()
             speedVariance = sqrt(variance)
         } else if (movingObs.isNotEmpty()) {
             movingCruisingSpeed = movingObs.first().speedKmh.coerceIn(MIN_MOVING_SPEED_KMH, MAX_PLAUSIBLE_SPEED_KMH)
             speedVariance = 16.0
         } else {
-            // No moving observations yet (e.g. departing station)
-            movingCruisingSpeed = DEFAULT_TRANSIT_SPEED_KMH
+            movingCruisingSpeed = calibratedPriorCruise
             speedVariance = 20.0
         }
 
-        // --- 3. TRAVEL TIME & UNCERTAINTY INTERVAL ---
-        // Pure moving time across remaining route distance
-        val movingTravelHours = remainingRouteKm / max(movingCruisingSpeed, MIN_MOVING_SPEED_KMH)
-        val movingTravelMinutes = (movingTravelHours * 60.0).toInt()
+        val movingObsSpanMs = if (movingObs.size >= 2) {
+            max(0L, movingObs.first().timestamp - movingObs.last().timestamp)
+        } else {
+            0L
+        }
+
+        // --- 3. HORIZON-BLENDED TRAVEL TIME & TERMINAL APPROACH DECELERATION ---
+        val movingTravelMinutes = computeHorizonAwareMovingMinutes(
+            remainingRouteKm = remainingRouteKm,
+            observedCruiseKmh = movingCruisingSpeed,
+            nominalCorridorKmh = calibratedPriorCruise,
+            observedSpanMinutes = (movingObsSpanMs / 60_000L).toInt(),
+            movingSampleCount = movingObs.size,
+            transportMode = transportMode
+        )
+
+        val effectiveCorridorSpeedKmh = if (movingTravelMinutes > 0 && remainingRouteKm > 0.5) {
+            (remainingRouteKm / (movingTravelMinutes / 60.0)).coerceIn(MIN_MOVING_SPEED_KMH, MAX_PLAUSIBLE_SPEED_KMH)
+        } else {
+            movingCruisingSpeed
+        }
 
         val baseTravelMinutes: Int
         val lowerMinutes: Int
         val upperMinutes: Int
 
         if (isStationary) {
-            // When stopped, expected remaining stop duration is modeled explicitly
             val expectedRemainingStopMinutes = if (stoppedMinutes < 5) 5 else min(25, stoppedMinutes / 2 + 5)
             baseTravelMinutes = movingTravelMinutes + expectedRemainingStopMinutes
 
-            // Lower bound: vehicle departs immediately at top cruise speed
-            val optimisticMovingMinutes = (remainingRouteKm / min(MAX_PLAUSIBLE_SPEED_KMH, movingCruisingSpeed * 1.15) * 60.0).toInt()
+            val optimisticMovingMinutes = (remainingRouteKm / min(MAX_PLAUSIBLE_SPEED_KMH, effectiveCorridorSpeedKmh * 1.15) * 60.0).toInt()
             lowerMinutes = max(1, optimisticMovingMinutes)
 
-            // Upper bound: extended delay + slower resumption
             val delayBuffer = max(10, (baseTravelMinutes * 0.35).toInt()) + stoppedMinutes
             upperMinutes = baseTravelMinutes + delayBuffer + (if (isGpsStale) (fixAgeMs / 60000).toInt() else 0)
         } else {
@@ -156,6 +178,7 @@ object EtaEngine {
 
             val baseUncertaintyPct = when {
                 isGpsStale -> 0.45
+                movementState == VehicleMovementState.SPEED_UNKNOWN -> 0.25
                 validObs.size < 3 -> 0.30
                 speedVariance > 25.0 -> 0.25
                 speedVariance > 15.0 -> 0.18
@@ -184,6 +207,7 @@ object EtaEngine {
             isOffCorridor -> ConfidenceLevel.LOW
             movingObs.isEmpty() -> ConfidenceLevel.LOW
             isStationary -> ConfidenceLevel.MEDIUM
+            movementState == VehicleMovementState.SPEED_UNKNOWN -> ConfidenceLevel.LOW
             validObs.isEmpty() -> ConfidenceLevel.LOW
             validObs.first().accuracyMeters > 75f -> ConfidenceLevel.LOW
             speedVariance > 25.0 -> ConfidenceLevel.MEDIUM
@@ -196,11 +220,13 @@ object EtaEngine {
             arrivalBlockedByAccuracy -> "Position near destination with low GPS accuracy (±${latestAccuracyMeters?.toInt() ?: 0}m); awaiting accurate fix before triggering arrival."
             isOffCorridor -> "Vehicle is ${((crossTrackOffCorridorKm * 10).toInt() / 10.0)} km off verified route corridor; ETA interval widened defensively."
             !geometryUsable -> geometryLimitationReason
-                ?: "Verified route geometry unavailable; geometry-dependent ETA disabled. Using corridor baseline estimate."
-            isStationary -> "Vehicle stationary for $stoppedMinutes min; ETA accounts for stop and ${movingCruisingSpeed.toInt()} km/h cruise speed."
+                ?: "Verified route geometry unavailable; using corridor baseline estimate."
+            isStationary -> "Vehicle stationary for $stoppedMinutes min; ETA accounts for stop and ${effectiveCorridorSpeedKmh.toInt()} km/h corridor speed."
+            movementState == VehicleMovementState.SPEED_UNKNOWN ->
+                "Instantaneous GPS speed unavailable; using conservative corridor baseline (~${effectiveCorridorSpeedKmh.toInt()} km/h)."
             movingObs.isEmpty() -> "Awaiting moving GPS speed telemetry; ETA interval widened conservatively."
             confidence == ConfidenceLevel.HIGH -> "High-confidence forecast based on steady velocity of ${movingCruisingSpeed.toInt()} km/h along verified route."
-            confidence == ConfidenceLevel.MEDIUM -> "Estimate derived from ${movingCruisingSpeed.toInt()} km/h cruising velocity along verified route."
+            confidence == ConfidenceLevel.MEDIUM -> "Estimate derived from ${effectiveCorridorSpeedKmh.toInt()} km/h corridor velocity along verified route."
             else -> "Wide interval due to sparse recent GPS fixes or variable speeds."
         }
 
@@ -216,7 +242,66 @@ object EtaEngine {
             isStationary = isStationary,
             stationaryDurationMs = stationaryDurationMs,
             isRouteAware = geometryUsable,
-            explanation = explanation
+            explanation = explanation,
+            movementState = movementState,
+            estimatedArrivalTimeMs = currentTimeMs + safePointMinutes * 60_000L
         )
+    }
+
+    private fun nominalCruiseSpeedFor(mode: String): Double {
+        return when (mode.trim().uppercase()) {
+            "TRAIN", "RAIL_CORRIDOR" -> DEFAULT_TRAIN_CRUISE_KMH
+            "BUS", "HIGHWAY_BUS" -> DEFAULT_BUS_HIGHWAY_CRUISE_KMH
+            else -> DEFAULT_CAR_HIGHWAY_CRUISE_KMH
+        }
+    }
+
+    private fun computeHorizonAwareMovingMinutes(
+        remainingRouteKm: Double,
+        observedCruiseKmh: Double,
+        nominalCorridorKmh: Double,
+        observedSpanMinutes: Int,
+        movingSampleCount: Int,
+        transportMode: String
+    ): Int {
+        if (remainingRouteKm <= 0.0) return 0
+
+        // Prevent short slow city departure traffic (e.g. 35 km/h over 5-15 min) from extrapolating over 500+ km
+        val shouldBlendLongDistancePrior = remainingRouteKm > 120.0 &&
+            (observedCruiseKmh < 45.0 || movingSampleCount < 6 || observedSpanMinutes < 35)
+
+        val totalHours = if (shouldBlendLongDistancePrior) {
+            val localHorizonKm = min(remainingRouteKm, 25.0)
+            val longHaulKm = (remainingRouteKm - localHorizonKm).coerceAtLeast(0.0)
+            val priorWeight = when {
+                observedSpanMinutes < 15 || movingSampleCount < 4 -> 0.78
+                observedCruiseKmh < 42.0 -> 0.72
+                else -> 0.50
+            }
+            val longHaulSpeedKmh = (observedCruiseKmh * (1.0 - priorWeight) + nominalCorridorKmh * priorWeight)
+                .coerceIn(MIN_MOVING_SPEED_KMH, MAX_PLAUSIBLE_SPEED_KMH)
+            (localHorizonKm / max(observedCruiseKmh, MIN_MOVING_SPEED_KMH)) +
+                (longHaulKm / max(longHaulSpeedKmh, MIN_MOVING_SPEED_KMH))
+        } else {
+            remainingRouteKm / max(observedCruiseKmh, MIN_MOVING_SPEED_KMH)
+        }
+
+        // Terminal approach deceleration for road vehicles: high highway speeds (> 58 km/h) cannot be
+        // maintained all the way through final city exit streets to the terminus.
+        val isRail = transportMode.trim().uppercase().let { it == "TRAIN" || it == "RAIL_CORRIDOR" }
+        val terminalAdjustmentHours = if (
+            !isRail &&
+            remainingRouteKm in 2.5..40.0 &&
+            observedCruiseKmh > 58.0
+        ) {
+            val approachKm = min(remainingRouteKm * 0.25, TERMINAL_APPROACH_CAP_KM)
+            val naiveHours = approachKm / observedCruiseKmh
+            val deceleratedHours = approachKm / TERMINAL_APPROACH_SPEED_KMH
+            (deceleratedHours - naiveHours).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+
+        return ((totalHours + terminalAdjustmentHours) * 60.0).toInt()
     }
 }

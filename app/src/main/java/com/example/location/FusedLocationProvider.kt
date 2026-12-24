@@ -164,7 +164,9 @@ class FusedLocationProvider(
 
         val priority = when (config.profile) {
             LocationPollingProfile.HIGH_PRECISION_APPROACH -> Priority.PRIORITY_HIGH_ACCURACY
-            LocationPollingProfile.BALANCED_CRUISE -> Priority.PRIORITY_BALANCED_POWER_ACCURACY
+            // Keep satellite GNSS active during cruise while preserving the longer 15s polling interval;
+            // BALANCED_POWER_ACCURACY drops highway GNSS fixes to coarse ±51m+ cell/Wi-Fi without speed.
+            LocationPollingProfile.BALANCED_CRUISE -> Priority.PRIORITY_HIGH_ACCURACY
             LocationPollingProfile.LOW_POWER_STATIONARY -> Priority.PRIORITY_BALANCED_POWER_ACCURACY
         }
 

@@ -23,8 +23,14 @@ class NocturneAlarmReceiver : BroadcastReceiver() {
             ACTION_ALARM_TRIGGER -> {
                 val destination = intent.getStringExtra("EXTRA_DESTINATION") ?: "Your Destination"
                 val eta = intent.getIntExtra("EXTRA_ETA", 30)
-                NocturneAlarmManager.triggerAlarmNow(appCtx, destination, eta)
-                // Persist alarmTriggered = true asynchronously so ETA updates do not re-fire after "I'm awake"
+                val isSnooze = intent.getBooleanExtra("EXTRA_IS_SNOOZE", false)
+
+                // Always fire user-requested snooze alarms and keep duplicate in-flight alarms idempotent
+                if (isSnooze || NocturneAlarmManager.isAlarmRinging.value) {
+                    NocturneAlarmManager.triggerAlarmNow(appCtx, destination, eta)
+                }
+
+                // Reconcile against live Room journey state so stale non-snooze alarms do not wake hours early
                 val pendingResult = try {
                     goAsync()
                 } catch (_: Exception) {
@@ -33,15 +39,50 @@ class NocturneAlarmReceiver : BroadcastReceiver() {
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         val db = NocturneDatabase.getInstance(appCtx)
-                val active = db.journeyDao().getActiveJourneyDirect()
-                if (active != null && active.status == JourneyStatus.ACTIVE) {
-                    db.journeyDao().markActiveAlarmTriggeredAndClearSnooze(
-                        journeyId = active.id,
-                        alarmTriggered = true,
-                        triggeredAtMs = System.currentTimeMillis()
-                    )
-                }
+                        val active = db.journeyDao().getActiveJourneyDirect()
+                        val nowMs = System.currentTimeMillis()
+                        if (active != null && active.status == JourneyStatus.ACTIVE) {
+                            val fixAgeMs = if (active.lastFixTimestamp > 0L) {
+                                (nowMs - active.lastFixTimestamp).coerceAtLeast(0L)
+                            } else {
+                                Long.MAX_VALUE
+                            }
+                            val hasFreshMismatch = !isSnooze &&
+                                !NocturneAlarmManager.isAlarmRinging.value &&
+                                !active.alarmTriggered &&
+                                !active.gpsStale &&
+                                fixAgeMs in 0L..240_000L &&
+                                active.etaMinutesPoint > active.wakeUpBufferMinutes + 5
+
+                            if (hasFreshMismatch) {
+                                val correctedMinutesUntilTrigger = (active.etaMinutesPoint - active.wakeUpBufferMinutes).coerceAtLeast(2)
+                                val correctedTriggerMs = nowMs + correctedMinutesUntilTrigger * 60_000L
+                                NocturneAlarmManager.scheduleExactAlarm(
+                                    context = appCtx,
+                                    triggerAtMillis = correctedTriggerMs,
+                                    destinationName = active.destinationName,
+                                    etaMinutes = active.etaMinutesPoint
+                                )
+                                db.journeyDao().updateJourney(
+                                    active.copy(targetScheduledAlarmMs = correctedTriggerMs)
+                                )
+                            } else if (!active.alarmTriggered || isSnooze) {
+                                if (!isSnooze && !NocturneAlarmManager.isAlarmRinging.value) {
+                                    NocturneAlarmManager.triggerAlarmNow(appCtx, active.destinationName, active.etaMinutesPoint.coerceAtLeast(1))
+                                }
+                                db.journeyDao().markActiveAlarmTriggeredAndClearSnooze(
+                                    journeyId = active.id,
+                                    alarmTriggered = true,
+                                    triggeredAtMs = nowMs
+                                )
+                            }
+                        } else if (!isSnooze && !NocturneAlarmManager.isAlarmRinging.value) {
+                            NocturneAlarmManager.triggerAlarmNow(appCtx, destination, eta)
+                        }
                     } catch (_: Exception) {
+                        if (!isSnooze && !NocturneAlarmManager.isAlarmRinging.value) {
+                            NocturneAlarmManager.triggerAlarmNow(appCtx, destination, eta)
+                        }
                     } finally {
                         pendingResult?.finish()
                     }

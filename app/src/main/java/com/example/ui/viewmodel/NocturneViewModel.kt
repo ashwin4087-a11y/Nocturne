@@ -41,7 +41,10 @@ import com.example.data.ticket.TicketImportManager
 import com.example.data.ticket.TicketImportResult
 import com.example.data.ticket.TicketImportSourceType
 import com.example.engine.GeoMath
+import com.example.engine.HistoricalCalibrationStore
+import com.example.engine.JourneyRuntimeTelemetryHolder
 import com.example.engine.RouteIntelligence
+import com.example.engine.RuntimeTelemetrySnapshot
 import com.example.location.AndroidLocationProvider
 import com.example.location.FallbackLocationProvider
 import com.example.location.FusedLocationProvider
@@ -247,6 +250,7 @@ class NocturneViewModel(
         mapOfflineCacheManager?.cacheStatus ?: MutableStateFlow(MapOfflineCacheStatus()).asStateFlow()
 
     val isTrackingServiceRunning: StateFlow<Boolean> = NocturneTrackingService.isTrackingActive
+    val activeRuntimeTelemetry: StateFlow<RuntimeTelemetrySnapshot?> = JourneyRuntimeTelemetryHolder.snapshotFlow
 
     private var searchJob: Job? = null
     private var originSearchJob: Job? = null
@@ -1010,6 +1014,17 @@ class NocturneViewModel(
                     putExtra(NocturneTrackingService.EXTRA_JOURNEY_ID, journeyId)
                 }
                 ContextCompat.startForegroundService(context, serviceIntent)
+                if (preservedRoute == null && routeDistanceSource == "ESTIMATED_ROUTE") {
+                    resolveMappedRouteForEstimatedJourneyAsync(
+                        journeyId = journeyId,
+                        destinationName = destinationName.trim(),
+                        destinationLat = destinationLat,
+                        destinationLon = destinationLon,
+                        transportMode = effectiveTransportMode,
+                        originName = resolvedOriginName,
+                        explicitOrigin = _selectedOrigin.value
+                    )
+                }
                 _trackingRecoveryNotice.value = null
                 onStarted()
             } catch (e: Exception) {
@@ -1031,16 +1046,124 @@ class NocturneViewModel(
         }
     }
 
+    private fun resolveMappedRouteForEstimatedJourneyAsync(
+        journeyId: Long,
+        destinationName: String,
+        destinationLat: Double,
+        destinationLon: Double,
+        transportMode: String,
+        originName: String?,
+        explicitOrigin: DestinationSuggestion?
+    ) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                var originCoords: Pair<Double, Double>? = explicitOrigin
+                    ?.takeIf { GeoMath.isValidCoordinate(it.lat, it.lon) }
+                    ?.let { it.lat to it.lon }
+
+                if (originCoords == null && !originName.isNullOrBlank()) {
+                    var resolvedOrigin: DestinationSuggestion? = null
+                    routingRepo.searchDestinations(originName, allowRemote = true).collect { state ->
+                        if (state is DestinationSearchState.Success && resolvedOrigin == null) {
+                            resolvedOrigin = state.suggestions.firstOrNull { GeoMath.isValidCoordinate(it.lat, it.lon) }
+                        }
+                    }
+                    originCoords = resolvedOrigin?.let { it.lat to it.lon }
+                }
+
+                val (origLat, origLon) = originCoords ?: return@launch
+                var mappedOption: RouteOption? = null
+                routingRepo.getRouteOptions(origLat, origLon, destinationLat, destinationLon, destinationName)
+                    .collect { state ->
+                        if (state is RouteSearchState.Success && mappedOption == null) {
+                            val expectedMode = if (transportMode.equals("TRAIN", ignoreCase = true)) {
+                                TransitMode.RAIL_CORRIDOR
+                            } else {
+                                TransitMode.HIGHWAY_BUS
+                            }
+                            mappedOption = state.routes.firstOrNull {
+                                it.mode == expectedMode &&
+                                    it.distanceSource == DistanceSource.MAPPED_ROUTE &&
+                                    it.polylinePoints.size >= 2
+                            }
+                        }
+                    }
+
+                val verified = mappedOption ?: return@launch
+                val current = journeyRepo.getActiveJourneyDirect()?.takeIf { it.id == journeyId } ?: return@launch
+                if (current.status != com.example.data.model.JourneyStatus.ACTIVE ||
+                    current.routeDistanceSource != "ESTIMATED_ROUTE"
+                ) {
+                    return@launch
+                }
+
+                journeyRepo.saveVerifiedJourneyRoute(
+                    journeyId = journeyId,
+                    route = verified,
+                    originLat = origLat,
+                    originLon = origLon,
+                    destLat = destinationLat,
+                    destLon = destinationLon
+                )
+                ActiveRouteHolder.currentTransportMode = transportMode
+                ActiveRouteHolder.activeRouteOption = verified
+                ActiveRouteHolder.activePolylinePoints = verified.polylinePoints
+
+                val updatedDistKm = if (current.lastKnownLat != null && current.lastKnownLon != null) {
+                    com.example.engine.RouteIntelligence.computeRemainingRouteDistance(
+                        currentLat = current.lastKnownLat,
+                        currentLon = current.lastKnownLon,
+                        destLat = destinationLat,
+                        destLon = destinationLon,
+                        circuityFactor = 1.0,
+                        transportMode = transportMode,
+                        geometryAssessment = com.example.engine.RouteIntelligence.assessVerifiedGeometry(
+                            transportMode = transportMode,
+                            routeDistanceSource = "MAPPED_ROUTE",
+                            persistedRoute = null,
+                            activeRouteOption = verified,
+                            activePolylinePoints = verified.polylinePoints
+                        )
+                    ).effectiveRemainingKm
+                } else {
+                    verified.distanceKm
+                }
+
+                journeyRepo.updateJourney(
+                    current.copy(
+                        routeDistanceSource = "MAPPED_ROUTE",
+                        routeCircuityFactor = 1.0,
+                        isRouteAware = true,
+                        remainingDistanceKm = updatedDistKm
+                    )
+                )
+            } catch (_: Exception) {
+                // Keep honest ESTIMATED_ROUTE fallback if offline or route service unavailable
+            }
+        }
+    }
+
     fun endJourney(completed: Boolean) {
         // Silence alarm, vibration, and notifications immediately before async DB work
         com.example.service.NotificationHelper.cancelAllJourneyNotifications(context)
         NocturneAlarmManager.cancelAlarm(context)
         ActiveRouteHolder.clear()
+        JourneyRuntimeTelemetryHolder.clearForJourney()
         _trackingRecoveryNotice.value = null
 
         viewModelScope.launch {
             val active = activeJourney.value ?: journeyRepo.getActiveJourneyDirect()
             if (active != null) {
+                if (completed) {
+                    val routeDistKm = runCatching {
+                        journeyRepo.getVerifiedRouteForJourney(active.id)?.distanceKm ?: 0.0
+                    }.getOrDefault(0.0)
+                    HistoricalCalibrationStore(context).recordVerifiedCompletion(
+                        journey = active,
+                        actualArrivalTimestampMs = System.currentTimeMillis(),
+                        observedTripDistanceKm = routeDistKm
+                    )
+                }
                 journeyRepo.endJourney(active.id, completed)
             } else {
                 journeyRepo.endAllActiveJourneys(completed)
